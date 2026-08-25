@@ -115,7 +115,13 @@ unique in both.
 
 `runs.id` is `integer` (not `bigint`) on purpose: it is what makes the
 "run id wider than int32 is a 404, not a 500" rule below meaningful, and it
-matches the reference implementation's column width.
+matches the reference implementation's column width. That rule holds for *any*
+width, including ids too wide for int64 — Python's `int` has no width, so the
+reference cannot distinguish them and neither may Phare.
+
+`ApplySchema` takes a `pg_advisory_lock` around the DDL. `CREATE ... IF NOT
+EXISTS` is not a concurrent-migration lock, and the schema is applied on every
+boot.
 
 ## The ledger transaction
 
@@ -194,6 +200,10 @@ body `{"detail": ...}` unless stated otherwise.
 | Unknown run id | every `/runs/{id}/...` route | 404 |
 | Wrong HTTP method on a known path | all routes | 405, **before** the API-key check |
 | Unknown path | — | 404, **before** the API-key check |
+| `Content-Type` present and not `application/json` or a `+json` suffix | all POST/PATCH | 422 — the reference never hands such a body to its JSON parser |
+| Request body not valid UTF-8, or carrying an unpaired `\uD800`–`\uDFFF` escape | all POST/PATCH | 422 — `encoding/json` would silently substitute U+FFFD and store a value nobody sent |
+| Request body larger than `MAX_BODY_BYTES` (default 64 MiB) | all POST/PATCH | **413** — a Phare hardening choice, not contract; the reference has no JSON body limit |
+| `limit` omitted on the read-back `GET` | read-back `GET` | defaults to 10 000 rows — a Phare hardening choice, not contract |
 
 ### Null, absent, and required
 
@@ -251,7 +261,9 @@ fields are present and null, never omitted.
 Batch POSTs → `202 {"status": "accepted"}` or `202 {"status": "duplicate"}`.
 
 Read-back `GET /runs/{id}/{stream}` → `200`, a JSON array **ordered by ascending
-`t`**, each row carrying `id`, `run_id`, `t`, that stream's measurement fields,
+`t`, then by `id`** — `t` is a client clock, so ties are ordinary, and without a
+tiebreaker a `limit` returns an arbitrary subset that two identical requests can
+disagree on — each row carrying `id`, `run_id`, `t`, that stream's measurement fields,
 and its nullable JSON column — matching Balise's `PoseOut`/`ImuOut`/… exactly.
 `seq`, `batch_id` and `received_at` are stored but deliberately **not** exposed,
 because Balise does not expose them either.
@@ -264,6 +276,11 @@ because Balise does not expose them either.
   and the same `seq` appearing in different batches.
 - Unknown/extra fields in a record or body — ignored, not rejected (matches
   Pydantic's default and keeps the contract forward-compatible).
+
+**A JSON *string* is accepted where an integer is wanted** (`"5"` → `5`), because
+`encoding/json` allows a string into a `json.Number` target whenever its contents
+are a valid JSON number — and because Pydantic does the same. See the correction
+in the review section below.
 
 **How Go gets the non-finite rules for free, and where it does not.**
 `encoding/json` refuses the bare `NaN`/`Infinity` tokens as invalid JSON and
@@ -297,12 +314,21 @@ what was accepted. What was **rejected, and why**, so the record is honest:
    Rejected as factually wrong: Balise's `PoseOut`/`ImuOut`/… expose `id`,
    `run_id`, `t`, the measurements and the JSON column, and nothing else
    (`app/schemas.py`). Phare matches Balise, not the review.
-4. **"Decide whether to reproduce Pydantic's lax string→int coercion."** Partly
-   rejected. Phare accepts an integral JSON float where an integer is wanted
-   (`1.0` → `1`, `1.5` → 422), matching Pydantic, but does **not** accept a
-   numeric *string* (`"5"`) for an integer field. No caller sends one, JSON has a
-   number type for a reason, and mimicking a coercion nobody uses would be
-   copying a quirk rather than a contract.
+4. **"Decide whether to reproduce Pydantic's lax string→int coercion."**
+   Accepted in full. Phare accepts an integral JSON float where an integer is
+   wanted (`1.0` → `1`, `1.5` → 422) **and** a numeric string (`"5"` → `5`),
+   both matching Pydantic.
+
+   **Correction (see [`GAP_AUDIT.md` F4](./GAP_AUDIT.md#f4)).** This item
+   originally said the opposite — that a numeric string was rejected, on the
+   grounds that "mimicking a coercion nobody uses would be copying a quirk
+   rather than a contract". That reasoning was wrong about the facts. Balise's
+   `Int32` is `Annotated[int, Field(...)]` (`app/params.py`), and Pydantic v2
+   under FastAPI's default lax mode coerces `"5"` to `5`; constructing
+   `PoseRecord(seq="5")` against Balise's own models returns `5`. Rejecting the
+   string would therefore have been the divergence. The implementation was
+   always compatible; only this paragraph was wrong, and it is the plan that has
+   been corrected rather than the code.
 
 ## Deliberate deviations from the reference implementation
 
@@ -352,6 +378,14 @@ gates them; absent, they skip.
 5. **Validation matrix.** Table-driven over the whole table above, per stream.
 6. **Auth.** Every route 401s without the key; `/health` 200s without it.
 7. `go test -race ./...` is the gate, not `go test`.
+8. **Adversarial matrix and hardening.** Everything in
+   [`GAP_AUDIT.md`](./GAP_AUDIT.md): the 500-hunt across every route, the
+   resource limits, the read-back's total order, and the post-claim rollback
+   path. `internal/api/hardening_test.go`.
+9. **Soak.** `scripts/soak` drives the real server over real HTTP with mixed
+   concurrent traffic and re-checks the database invariants in one
+   REPEATABLE READ snapshot per pass. Seven injected faults prove each check can
+   fail; `-inject list` enumerates them.
 
 ## Conformance method
 
