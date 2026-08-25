@@ -56,7 +56,15 @@ func run(log *slog.Logger) error {
 		Handler: (&api.Server{
 			Store: st, APIKey: apiKey, Log: log, MaxBodyBytes: maxBody,
 		}).Handler(),
+		// ReadHeaderTimeout alone leaves the body phase unbounded: a client that
+		// completes its headers and then dribbles the body pins a goroutine and a
+		// socket for as long as it likes. ReadTimeout is generous because a
+		// legitimate multi-megabyte batch over a slow uplink is a real client.
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       2 * time.Minute,
+		WriteTimeout:      2 * time.Minute,
+		IdleTimeout:       2 * time.Minute,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	errc := make(chan error, 1)
@@ -73,9 +81,14 @@ func run(log *slog.Logger) error {
 	case <-ctx.Done():
 	}
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	log.Info("shutting down, draining in-flight requests")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	return srv.Shutdown(shutdownCtx)
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		return err
+	}
+	log.Info("shutdown complete")
+	return nil
 }
 
 func env(key, fallback string) string {
