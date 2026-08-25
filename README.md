@@ -67,6 +67,7 @@ Every other route requires `X-API-Key` matching `API_KEY`.
 | `API_KEY` | `phare-dev-key` | Required in `X-API-Key` on every route except `/health`. Development default only. |
 | `ADDR` | `:8090` | Listen address. |
 | `DB_MAX_CONNS` | `16` | pgx pool size. |
+| `MAX_BODY_BYTES` | `67108864` (64 MiB) | Largest accepted request body; over it is a `413`. See [Hardening](#hardening). |
 
 ## Usage
 
@@ -112,6 +113,22 @@ GET   /runs/{id}/{stream}?t_start=&t_end=&limit=    # read-back, ordered by asce
 ```
 
 `PATCH` distinguishes absent from null: omitting `ground_truth_end_pose_json` leaves it unchanged, an explicit `null` clears it, and an object replaces it.
+
+The read-back is ordered by ascending `t` and then by `id`. `t` is a client clock, so ties are ordinary, and without the tiebreaker a `limit` would return an arbitrary subset that two identical requests could disagree on. A request that names no `limit` gets 10 000 rows — see [Hardening](#hardening).
+
+## Hardening
+
+Phare was audited against its own documentation after it was written: [`docs/GAP_AUDIT.md`](./docs/GAP_AUDIT.md) records seventeen findings and their fixes, the one finding an independent review demolished, and what that review caught which the audit had missed.
+
+Three of those fixes are **deliberate divergences from the reference implementation**, made where the contract is silent and the silence is a denial-of-service surface rather than a specification:
+
+| Behaviour | Phare | Balise | Why |
+| --- | --- | --- | --- |
+| Request body limit | `413` above `MAX_BODY_BYTES`, default 64 MiB | none on the JSON path (its 32 MiB limit is for blob uploads) | An unbounded read buffers an attacker-chosen body per connection. The default is the size Phare already silently truncated at, so nothing that worked before fails now — and it is configurable |
+| Read-back with no `limit` | capped at 10 000 rows | unbounded | An unlimited read materialises the whole run twice: as row maps, then as the marshalled response |
+| Server timeouts | explicit read, write and idle timeouts | uvicorn defaults | Without a `ReadTimeout`, a client that completes its headers and then dribbles the body pins a goroutine and a socket indefinitely |
+
+Everything else the audit changed moved Phare **towards** the reference rather than away from it: a non-JSON `Content-Type` is now a `422` as FastAPI makes it, a run id outside int32 is a `404` at any width as Python's unbounded `int` makes it, and a body that is not valid UTF-8 is refused instead of being silently rewritten.
 
 ## Scope
 
@@ -165,13 +182,53 @@ Verified in the database afterwards: 5401 pose rows, 36001 IMU rows, 830 ledger 
 ```bash
 docker compose up -d --wait db
 go test -race ./...
+golangci-lint run ./...
 ```
 
 ```
 ok  	github.com/b-rine/phare/internal/api	2.696s
 ```
 
-15 top-level tests and 55 subtests, all against the real Postgres on 5438 — there is no in-memory substitute worth having, because the ledger's guarantee is a Postgres unique-index guarantee and a fake would only prove the fake. They cover the ledger under 24-way concurrency (same `batch_id` and distinct `batch_id`s), the "rejected batch leaves no claim" property, the full validation matrix per stream, `PATCH`'s absent/null/present semantics, and that routing precedes authentication so an unknown path is a 404 rather than a 401.
+27 top-level tests and 71 subtests, all against the real Postgres on 5438 — there is no in-memory substitute worth having, because the ledger's guarantee is a Postgres unique-index guarantee and a fake would only prove the fake. They cover the ledger under 24-way concurrency (same `batch_id` and distinct `batch_id`s), the "rejected batch leaves no claim" property, the full validation matrix per stream, `PATCH`'s absent/null/present semantics, and that routing precedes authentication so an unknown path is a 404 rather than a 401 — plus every finding in the gap audit, each with a test that failed before its fix.
+
+Two of those deserve calling out, because they are the ones a passing suite would otherwise never reach. `TestFailureAfterTheClaimRollsTheClaimBack` installs a Postgres trigger that raises on insert, so the transaction fails *after* the ledger claim rather than before it, and asserts that the claim is gone and the same `batch_id` is still accepted on retry — that is the lost-acknowledgement path, and it is the difference between a safe retry and a silently dropped batch. `TestReadBackOrderIsDeterministicUnderTiedT` writes 200 records that share one `t` and requires twelve identical `limit=25` requests to return the same rows.
+
+### Soak
+
+`scripts/soak` drives a running server over real HTTP with concurrent mixed traffic — fresh batches, deliberate duplicate resends, the same batch fired from four goroutines at once, adversarial rejects, run creation and `mark_ended` patches — and re-checks the database invariants in **one REPEATABLE READ snapshot per pass**, so a batch that is committing is either wholly visible or wholly invisible and "half a batch" is a real defect rather than a torn read.
+
+```bash
+go run ./scripts/soak -duration 3m -workers 24 -runs 8
+```
+
+```
+soak: accepted=32861 duplicate=25487 rejected-4xx=4319 runs-created=513 patches=2047 5xx=0 transport-errors=0
+soak: all invariants held
+```
+
+That is 36 consecutive clean invariant passes over three minutes. Six invariants are checked every five seconds: every stream row's run exists; every ledger claim is backed by exactly the batch the client sent, never fewer rows and never more; no record exists under a `batch_id` the ledger has not claimed; per-`(run, stream)` row counts equal the sum of the claimed batches' sizes; no `NaN` or `±Infinity` is ever stored; and no control character survives into a text column. Any 5xx is itself a violation.
+
+A check that has never been seen to fail is not evidence of anything, so `-inject` corrupts the database directly, behind the server's back, and `-inject-after` does it *mid-soak* — which is the part that matters, because the expected-state model lives in the soak process and a batch corrupted after another process has exited is simply unknown to it. All seven faults are caught, each by the check named for it, and the run fails if the wrong check fires:
+
+```
+$ go run ./scripts/soak -duration 20s -inject partial-batch -inject-after 8s
+injected "partial-batch": deleted pose row 715432 from batch e1f951e3-…
+PROOF OK: fault "partial-batch" was caught by check ledger_matches_records
+```
+
+| Fault | Caught by |
+| --- | --- |
+| `partial-batch` — delete one record of a committed batch | `ledger_matches_records` |
+| `duplicate-records` — re-insert a batch's rows | `ledger_matches_records` |
+| `orphan-ledger` — a claim with no records | `ledger_matches_records` |
+| `unclaimed-records` — a row under a `batch_id` nothing claimed | `no_unclaimed_records` |
+| `nan-row` — `UPDATE poses SET x = 'NaN'` | `no_non_finite` |
+| `control-char-text` — append `chr(1)` to a text column | `no_control_chars_in_text` |
+| `orphan-run` — drop the FK, insert a row under a missing run | `every_rows_run_exists` |
+
+`orphan-ledger` is the one that improved the checks rather than confirming them: it was not caught at first, because the size comparison only covered batches the soak had itself declared. A ledger claim with **zero** records is a violation whether or not this process knows the batch — `records` is never empty and the snapshot is atomic — and the check says so now.
+
+Postgres cannot store `U+0000` in `text` or `jsonb` at all, so a scan for one would be unfalsifiable; the storage-side check is for the neighbouring C0 control characters the NUL rule implies, and the API-level NUL rejection is covered by the test suite instead.
 
 ## Benchmark
 
