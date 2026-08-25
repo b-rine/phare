@@ -1,5 +1,6 @@
 .env
 /phare
+/loadgen
 /bin-loadgen
 /bin/
 *.log
