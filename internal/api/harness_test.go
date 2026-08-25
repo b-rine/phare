@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -18,9 +19,11 @@ import (
 const testAPIKey = "test-key"
 
 type harness struct {
-	t      *testing.T
-	server *httptest.Server
-	store  *store.Store
+	t            *testing.T
+	server       *httptest.Server
+	store        *store.Store
+	maxBody      int
+	defaultLimit int
 }
 
 // newHarness starts a real HTTP server against the real Postgres. There is no
@@ -48,7 +51,8 @@ func newHarness(t *testing.T) *harness {
 		Log:    slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}).Handler())
 
-	h := &harness{t: t, server: srv, store: st}
+	h := &harness{t: t, server: srv, store: st,
+		maxBody: api.DefaultMaxBodyBytes, defaultLimit: api.DefaultReadLimit}
 	t.Cleanup(func() {
 		srv.Close()
 		st.Close()
@@ -151,4 +155,27 @@ func status(raw []byte) string {
 	}
 	json.Unmarshal(raw, &out)
 	return out.Status
+}
+
+// maxBody and defaultLimit mirror the server's own constants so a test asserts
+// against the shipped policy rather than a copy of it that can drift.
+var _ = api.DefaultReadLimit
+
+func (h *harness) readIDs(runID int32, stream, query string) []int64 {
+	h.t.Helper()
+	code, raw := h.req("GET", fmt.Sprintf("/runs/%d/%s%s", runID, stream, query), nil)
+	if code != http.StatusOK {
+		h.t.Fatalf("read %s: %d %s", stream, code, raw)
+	}
+	var rows []struct {
+		ID int64 `json:"id"`
+	}
+	if err := json.Unmarshal(raw, &rows); err != nil {
+		h.t.Fatalf("decode read-back: %v (%s)", err, raw)
+	}
+	out := make([]int64, len(rows))
+	for i, r := range rows {
+		out[i] = r.ID
+	}
+	return out
 }
