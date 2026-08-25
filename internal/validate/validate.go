@@ -134,7 +134,17 @@ func JSONObject(field string, raw json.RawMessage) ([]byte, error) {
 	if err := walk(field, obj); err != nil {
 		return nil, err
 	}
-	return raw, nil
+	// Store the *validated* value, never the caller's bytes. The two can differ
+	// — duplicate keys (the decoder keeps the last), invalid UTF-8 and lone
+	// surrogate escapes (the decoder substitutes U+FFFD) — and every such
+	// disagreement is something jsonb refuses, which would be a 500 mid-
+	// transaction. Nothing is lost by normalising: jsonb reorders keys and
+	// renormalises numbers on storage anyway.
+	normalised, err := json.Marshal(obj)
+	if err != nil {
+		return nil, errf("%s could not be normalised for storage", field)
+	}
+	return normalised, nil
 }
 
 func walk(field string, node any) error {
