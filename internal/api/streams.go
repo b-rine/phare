@@ -13,7 +13,9 @@ import (
 	"github.com/b-rine/phare/internal/validate"
 )
 
-const maxReadLimit = 50000
+// maxReadLimit is the largest limit a caller may ask for, and also what they
+// get when they ask for none. See DefaultReadLimit.
+const maxReadLimit = DefaultReadLimit
 
 // Stream binds a stream's storage shape to its record decoder. The five batch
 // endpoints differ only in these two things.
@@ -81,25 +83,25 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, stream Stream) {
 	}
 
 	var body batchBody
-	if err := readBody(r, &body); err != nil {
-		s.fail(w, err)
+	if err := s.readBody(w, r, &body); err != nil {
+		s.fail(w, r, err)
 		return
 	}
 	if body.BatchID == nil {
-		s.fail(w, &validate.Error{Msg: "batch_id is required"})
+		s.fail(w, r, &validate.Error{Msg: "batch_id is required"})
 		return
 	}
 	batchID, err := uuid.Parse(*body.BatchID)
 	if err != nil {
-		s.fail(w, &validate.Error{Msg: "batch_id must be a UUID"})
+		s.fail(w, r, &validate.Error{Msg: "batch_id must be a UUID"})
 		return
 	}
 	if body.Records == nil {
-		s.fail(w, &validate.Error{Msg: "records is required"})
+		s.fail(w, r, &validate.Error{Msg: "records is required"})
 		return
 	}
 	if len(*body.Records) == 0 {
-		s.fail(w, &validate.Error{Msg: "records must not be empty"})
+		s.fail(w, r, &validate.Error{Msg: "records must not be empty"})
 		return
 	}
 
@@ -113,7 +115,7 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, stream Stream) {
 			if errors.As(err, &verr) {
 				verr.Msg = "records[" + strconv.Itoa(i) + "]: " + verr.Msg
 			}
-			s.fail(w, err)
+			s.fail(w, r, err)
 			return
 		}
 		rows = append(rows, append([]any{runID, t, batchID.String(), seq}, extra...))
@@ -125,7 +127,7 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, stream Stream) {
 		return
 	}
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 
@@ -145,17 +147,17 @@ func (s *Server) readStream(w http.ResponseWriter, r *http.Request, stream Strea
 	q := r.URL.Query()
 	tStart, err := floatParam(q, "t_start")
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	tEnd, err := floatParam(q, "t_end")
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	limit, err := limitParam(q)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 
@@ -165,7 +167,7 @@ func (s *Server) readStream(w http.ResponseWriter, r *http.Request, stream Strea
 		return
 	}
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, rows)
@@ -183,17 +185,21 @@ func floatParam(q map[string][]string, name string) (*float64, error) {
 	return &v, nil
 }
 
-func limitParam(q map[string][]string) (*int32, error) {
+// limitParam applies DefaultReadLimit when the caller names no limit. An
+// unbounded read-back materialises the whole run twice — as row maps and again
+// as the marshalled response — so one authenticated GET could exhaust the
+// server. The reference implementation has no such cap; this is a Phare
+// hardening choice, recorded in the README.
+func limitParam(q map[string][]string) (int32, error) {
 	vals, ok := q["limit"]
 	if !ok || len(vals) == 0 || vals[0] == "" {
-		return nil, nil
+		return DefaultReadLimit, nil
 	}
 	v, err := strconv.ParseInt(vals[0], 10, 64)
 	if err != nil || v < 1 || v > maxReadLimit {
-		return nil, &validate.Error{Msg: "limit must be between 1 and " + strconv.Itoa(maxReadLimit)}
+		return 0, &validate.Error{Msg: "limit must be between 1 and " + strconv.Itoa(maxReadLimit)}
 	}
-	n := int32(v)
-	return &n, nil
+	return int32(v), nil
 }
 
 // --- per-stream record decoders ---

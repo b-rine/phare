@@ -67,6 +67,7 @@ Every other route requires `X-API-Key` matching `API_KEY`.
 | `API_KEY` | `phare-dev-key` | Required in `X-API-Key` on every route except `/health`. Development default only. |
 | `ADDR` | `:8090` | Listen address. |
 | `DB_MAX_CONNS` | `16` | pgx pool size. |
+| `MAX_BODY_BYTES` | `67108864` (64 MiB) | Largest accepted request body; over it is a `413`. See [Hardening](#hardening). |
 
 ## Usage
 
@@ -112,6 +113,22 @@ GET   /runs/{id}/{stream}?t_start=&t_end=&limit=    # read-back, ordered by asce
 ```
 
 `PATCH` distinguishes absent from null: omitting `ground_truth_end_pose_json` leaves it unchanged, an explicit `null` clears it, and an object replaces it.
+
+The read-back is ordered by ascending `t` and then by `id`. `t` is a client clock, so ties are ordinary, and without the tiebreaker a `limit` would return an arbitrary subset that two identical requests could disagree on. A request that names no `limit` gets 50 000 — the same ceiling an explicit `limit` may ask for, so the rule is "never more than this, whether or not you ask" — see [Hardening](#hardening).
+
+## Hardening
+
+Phare was audited against its own documentation after it was written: [`docs/GAP_AUDIT.md`](./docs/GAP_AUDIT.md) records seventeen findings and their fixes, the one finding an independent review demolished, and what that review caught which the audit had missed.
+
+Three of those fixes are **deliberate divergences from the reference implementation**, made where the contract is silent and the silence is a denial-of-service surface rather than a specification:
+
+| Behaviour | Phare | Balise | Why |
+| --- | --- | --- | --- |
+| Request body limit | `413` above `MAX_BODY_BYTES`, default 64 MiB | none on the JSON path (its 32 MiB limit is for blob uploads) | An unbounded read buffers an attacker-chosen body per connection. The default is the size Phare already silently truncated at, so nothing that worked before fails now — and it is configurable |
+| Read-back with no `limit` | capped at 50 000 rows, the same ceiling an explicit `limit` may name | unbounded | An unlimited read materialises the whole run twice: as row maps, then as the marshalled response |
+| Server timeouts | explicit read, write and idle timeouts | uvicorn defaults | Without a `ReadTimeout`, a client that completes its headers and then dribbles the body pins a goroutine and a socket indefinitely |
+
+Everything else the audit changed moved Phare **towards** the reference rather than away from it: a non-JSON `Content-Type` is now a `422` as FastAPI makes it, a run id outside int32 is a `404` at any width as Python's unbounded `int` makes it, and a body that is not valid UTF-8 is refused instead of being silently rewritten.
 
 ## Scope
 
@@ -165,65 +182,165 @@ Verified in the database afterwards: 5401 pose rows, 36001 IMU rows, 830 ledger 
 ```bash
 docker compose up -d --wait db
 go test -race ./...
+golangci-lint run ./...
 ```
 
 ```
 ok  	github.com/b-rine/phare/internal/api	2.696s
 ```
 
-15 top-level tests and 55 subtests, all against the real Postgres on 5438 — there is no in-memory substitute worth having, because the ledger's guarantee is a Postgres unique-index guarantee and a fake would only prove the fake. They cover the ledger under 24-way concurrency (same `batch_id` and distinct `batch_id`s), the "rejected batch leaves no claim" property, the full validation matrix per stream, `PATCH`'s absent/null/present semantics, and that routing precedes authentication so an unknown path is a 404 rather than a 401.
+27 top-level tests and 71 subtests, all against the real Postgres on 5438 — there is no in-memory substitute worth having, because the ledger's guarantee is a Postgres unique-index guarantee and a fake would only prove the fake. They cover the ledger under 24-way concurrency (same `batch_id` and distinct `batch_id`s), the "rejected batch leaves no claim" property, the full validation matrix per stream, `PATCH`'s absent/null/present semantics, and that routing precedes authentication so an unknown path is a 404 rather than a 401 — plus every finding in the gap audit, each with a test that failed before its fix.
+
+Two of those deserve calling out, because they are the ones a passing suite would otherwise never reach. `TestFailureAfterTheClaimRollsTheClaimBack` installs a Postgres trigger that raises on insert, so the transaction fails *after* the ledger claim rather than before it, and asserts that the claim is gone and the same `batch_id` is still accepted on retry — that is the lost-acknowledgement path, and it is the difference between a safe retry and a silently dropped batch. `TestReadBackOrderIsDeterministicUnderTiedT` writes 200 records that share one `t` and requires twelve identical `limit=25` requests to return the same rows.
+
+### Soak
+
+`scripts/soak` drives a running server over real HTTP with concurrent mixed traffic — fresh batches, deliberate duplicate resends, the same batch fired from four goroutines at once, adversarial rejects, run creation and `mark_ended` patches — and re-checks the database invariants in **one REPEATABLE READ snapshot per pass**, so a batch that is committing is either wholly visible or wholly invisible and "half a batch" is a real defect rather than a torn read.
+
+```bash
+go run ./scripts/soak -duration 3m -workers 24 -runs 8
+```
+
+```
+soak: accepted=32861 duplicate=25487 rejected-4xx=4319 runs-created=513 patches=2047 5xx=0 transport-errors=0
+soak: all invariants held
+```
+
+That is 36 consecutive clean invariant passes over three minutes. Six invariants are checked every five seconds: every stream row's run exists; every ledger claim is backed by exactly the batch the client sent, never fewer rows and never more; no record exists under a `batch_id` the ledger has not claimed; per-`(run, stream)` row counts equal the sum of the claimed batches' sizes; no `NaN` or `±Infinity` is ever stored; and no control character survives into a text column. Any 5xx is itself a violation.
+
+A check that has never been seen to fail is not evidence of anything, so `-inject` corrupts the database directly, behind the server's back, and `-inject-after` does it *mid-soak* — which is the part that matters, because the expected-state model lives in the soak process and a batch corrupted after another process has exited is simply unknown to it. All seven faults are caught, each by the check named for it, and the run fails if the wrong check fires:
+
+```
+$ go run ./scripts/soak -duration 20s -inject partial-batch -inject-after 8s
+injected "partial-batch": deleted pose row 715432 from batch e1f951e3-…
+PROOF OK: fault "partial-batch" was caught by check ledger_matches_records
+```
+
+| Fault | Caught by |
+| --- | --- |
+| `partial-batch` — delete one record of a committed batch | `ledger_matches_records` |
+| `duplicate-records` — re-insert a batch's rows | `ledger_matches_records` |
+| `orphan-ledger` — a claim with no records | `ledger_matches_records` |
+| `unclaimed-records` — a row under a `batch_id` nothing claimed | `no_unclaimed_records` |
+| `nan-row` — `UPDATE poses SET x = 'NaN'` | `no_non_finite` |
+| `control-char-text` — append `chr(1)` to a text column | `no_control_chars_in_text` |
+| `orphan-run` — drop the FK, insert a row under a missing run | `every_rows_run_exists` |
+
+`orphan-ledger` is the one that improved the checks rather than confirming them: it was not caught at first, because the size comparison only covered batches the soak had itself declared. A ledger claim with **zero** records is a violation whether or not this process knows the batch — `records` is never empty and the snapshot is atomic — and the check says so now.
+
+Postgres cannot store `U+0000` in `text` or `jsonb` at all, so a scan for one would be unfalsifiable; the storage-side check is for the neighbouring C0 control characters the NUL rule implies, and the API-level NUL rejection is covered by the test suite instead.
 
 ## Benchmark
 
-One load generator (`scripts/loadgen`), one machine, both servers and both databases on that same machine, PostgreSQL 16 on both sides. 20 s measured after a 3 s warmup, `poses` stream throughout.
+One load generator (`scripts/loadgen`), one machine, both servers and both
+databases on that same machine, PostgreSQL 16 on both sides. 20 s measured after
+a 3 s warmup, `poses` stream throughout.
 
-**Read the caveats before the numbers** — several of these comparisons are not apples to apples, and the interesting result is in the batch-size sweep, not the headline.
+**Every configuration is five runs, reported as mean ± standard deviation.** The
+first version of this table was a single run per configuration, and re-running it
+properly changed one of its conclusions — see
+[What changed when this was re-run](#what-changed-when-this-was-re-run). Both
+databases are reset before the sweep, because measuring an insert path against a
+table with a million rows of test data in it measures autovacuum as much as it
+measures the server.
+
+**Read the caveats before the numbers** — several of these comparisons are not
+apples to apples, and the interesting result is in the batch-size sweep, not the
+headline.
 
 ### Concurrency sweep, batch size 50
 
-| Target | Conc. | batches/s | records/s | p50 | p95 | p99 |
+| Target | Conc. | batches/s | records/s | p50 ms | p95 ms | p99 ms |
 | --- | --- | --- | --- | --- | --- | --- |
-| Phare | 1 | **38.3** | **1 914** | 22.6 ms | 40.8 ms | 104.7 ms |
-| Balise (1 worker) | 1 | 18.1 | 906 | 48.7 ms | 84.2 ms | 149.2 ms |
-| Phare | 8 | **138.6** | **6 929** | 49.7 ms | 95.1 ms | 197.5 ms |
-| Balise (1 worker) | 8 | 53.8 | 2 692 | 145.3 ms | 211.3 ms | 287.8 ms |
-| Balise (4 workers) | 8 | 72.6 | 3 632 | 89.9 ms | 230.3 ms | 424.0 ms |
-| Phare | 32 | **217.7** | **10 885** | 137.1 ms | 232.4 ms | 455.5 ms |
-| Balise (1 worker) | 32 | 52.0 | 2 600 | 576.8 ms | 1161.9 ms | 2085.3 ms |
-| Balise (4 workers) | 32 | 148.7 | 7 434 | 203.0 ms | 367.0 ms | 511.3 ms |
+| **Phare** | 1 | **34.6 ± 5.0** | **1 729 ± 252** | 25.2 ± 1.8 | 49.0 ± 14.4 | 72.1 ± 22.2 |
+| Balise (1 worker) | 1 | 13.4 ± 1.7 | 672 ± 87 | 63.2 ± 2.6 | 113.5 ± 47.1 | 205.7 ± 176.6 |
+| Balise (4 workers) | 1 | 18.2 ± 0.8 | 911 ± 42 | 49.7 ± 0.9 | 78.7 ± 12.3 | 129.8 ± 33.2 |
+| **Phare** | 8 | **131.0 ± 17.1** | **6 552 ± 857** | 49.5 ± 0.5 | 118.7 ± 57.0 | 196.5 ± 153.8 |
+| Balise (1 worker) | 8 | 49.5 ± 4.6 | 2 477 ± 230 | 152.3 ± 17.5 | 250.6 ± 35.0 | 317.3 ± 47.8 |
+| Balise (4 workers) | 8 | 91.3 ± 7.6 | 4 564 ± 382 | 81.3 ± 5.9 | 135.1 ± 27.6 | 215.4 ± 88.6 |
+| Phare | 32 | 162.6 ± 28.4 | 8 128 ± 1 419 | 162.2 ± 21.0 | 370.4 ± 127.5 | 1231.1 ± 727.2 |
+| Balise (1 worker) | 32 | 45.0 ± 7.1 | 2 248 ± 355 | 663.8 ± 87.2 | 1325.8 ± 422.7 | 1852.6 ± 987.9 |
+| Balise (4 workers) | 32 | 169.6 ± 17.0 | 8 478 ± 852 | 161.2 ± 26.8 | 358.8 ± 52.0 | 609.5 ± 135.6 |
 
-Zero errors in every run.
+Zero errors in all 70 runs.
+
+**At concurrency 32 the two are tied.** 162.6 ± 28.4 against 169.6 ± 17.0 is a
+difference of about a quarter of one standard deviation. Phare's lead is real at
+concurrency 1 and 8 — roughly 1.4× over four-worker Balise at 8 — and it is gone
+by 32, where both stacks are limited by the same Postgres.
 
 ### Batch-size sweep, concurrency 8 — the honest part
 
-| Target | Batch size | batches/s | records/s | p50 | p99 |
+| Target | Batch size | batches/s | records/s | p50 ms | p99 ms |
 | --- | --- | --- | --- | --- | --- |
-| Balise (4 workers) | 1 | **146.6** | **146.6** | 49.1 ms | 127.7 ms |
-| Phare | 1 | 144.1 | 144.1 | 49.3 ms | 204.5 ms |
-| Balise (4 workers) | 500 | 20.8 | 10 377 | 351.8 ms | 922.9 ms |
-| Phare | 500 | **32.0** | **16 022** | 208.5 ms | 797.0 ms |
+| Phare | 1 | 146.1 ± 5.9 | 146 ± 6 | 48.9 ± 0.2 | 162.4 ± 43.1 |
+| Balise (4 workers) | 1 | 143.2 ± 6.4 | 143 ± 6 | 47.8 ± 3.3 | 142.8 ± 24.1 |
+| **Phare** | 500 | **42.1 ± 7.3** | **21 067 ± 3 628** | 157.2 ± 29.9 | 1128.4 ± 702.9 |
+| Balise (4 workers) | 500 | 17.5 ± 1.1 | 8 771 ± 560 | 422.8 ± 27.2 | 976.1 ± 316.5 |
 
-**At batch size 1, Go does not win.** Balise is marginally ahead on throughput (146.6 vs 144.1 batches/s, ~1.7%, within run-to-run noise) and has a better p99. With one record per request there is nothing to batch: the cost is one HTTP round trip plus one transaction, and both stacks pay it identically. Phare's advantage is entirely in the per-record insert path (`COPY` via pgx versus SQLAlchemy's per-row INSERTs), and it grows with batch size. That is a *design* difference — no ORM — far more than a language one.
+**At batch size 1 there is no difference.** 146.1 ± 5.9 versus 143.2 ± 6.4 — the
+error bars overlap almost completely. With one record per request there is
+nothing to batch: the cost is one HTTP round trip plus one transaction, and both
+stacks pay it identically.
+
+Phare's advantage is entirely in the per-record insert path (`COPY` via pgx
+versus SQLAlchemy's per-row INSERTs), and it grows with batch size: a **2.4×**
+records/s advantage at batch 500, against parity at batch 1. That is a *design*
+difference — no ORM — far more than a language one.
 
 ### Is it just "Go uses every core"?
 
-No. Pinning the Phare server to a single core with `GOMAXPROCS=1` costs it almost nothing:
+No. Pinning the Phare server to a single core costs it nothing measurable:
 
 | Target | Conc. | batches/s | records/s |
 | --- | --- | --- | --- |
-| Phare, all 12 cores | 32 | 217.7 | 10 885 |
-| Phare, `GOMAXPROCS=1` | 32 | 212.8 | 10 641 |
+| Phare, all 12 cores | 32 | 162.6 ± 28.4 | 8 128 ± 1 419 |
+| Phare, `GOMAXPROCS=1` | 32 | 180.8 ± 30.8 | 9 038 ± 1 539 |
 
-At 2 % difference the server is not CPU-bound; it is waiting on Postgres. So the gap over Balise is not a core-count artefact — but by the same token it is not evidence of Go being a faster language either. It is evidence about the write path.
+The single-core figure is nominally *higher*, which is not a real effect either —
+both are one standard deviation wide and they overlap. The point stands and is
+now better supported than it was: the server is not CPU-bound, it is waiting on
+Postgres. So the gap over Balise is not a core-count artefact — but by the same
+token it is not evidence of Go being a faster language.
+
+### What changed when this was re-run
+
+The original table was one run per configuration. Repeating it five times per
+configuration changed one conclusion and strengthened another:
+
+| Claim in the single-run table | Status after n=5 |
+| --- | --- |
+| Phare 217.7 vs 4-worker Balise 148.7 at concurrency 32 — a ~1.5× lead | **Withdrawn.** 162.6 ± 28.4 vs 169.6 ± 17.0: a tie. The original figures were one draw each from distributions this wide |
+| Balise marginally ahead at batch size 1 (146.6 vs 144.1) | **Confirmed as noise**, which is what the text already said. It now measures 146.1 ± 5.9 vs 143.2 ± 6.4 — the sign flipped, the conclusion did not |
+| Phare 1.5× ahead at batch size 500 | **Strengthened** to 2.4× (21 067 ± 3 628 vs 8 771 ± 560 records/s) |
+| `GOMAXPROCS=1` costs ~2 % | **Confirmed**, and better supported: the difference is inside one standard deviation in *either* direction |
+
+The lesson is in the standard deviations. Phare at concurrency 32 varies by 17 %
+run to run; the original single-run number happened to land high and the
+comparison happened to land in its favour. Nothing about the code changed between
+the two tables.
 
 ### Caveats
 
-- **The storage layers differ, and this is the largest unquantified confound.** Balise's stream tables are TimescaleDB hypertables (chunk routing on every insert); Phare's are plain Postgres tables. Some of the gap is that, not the application. Making this apples-to-apples would mean adding TimescaleDB to Phare purely to be slower, which is not a thing worth building.
-- **The insert paths differ by design.** pgx `CopyFrom` versus SQLAlchemy ORM `add_all`. This is the intended comparison — "no ORM" is a stated design choice — but it is a library choice, not a language verdict.
-- **The client shares the box** with both servers and both databases, so it competes for CPU and every absolute number is lower than a two-box setup would give. Ratios are more trustworthy than absolutes.
-- **Pool sizes are not matched**: Phare uses a 16-connection pgx pool; Balise uses SQLAlchemy's default async pool. Both were left at their own defaults rather than tuned, in either direction.
-- **Balise is measured at both 1 and 4 uvicorn workers.** One worker is its documented posture; four is a fairer fight, and it is the four-worker numbers that appear in the batch-size sweep.
-- Single machine, single run per configuration, no repetition or confidence intervals. Treat ~5 % differences as noise.
+- **The storage layers differ, and this is the largest unquantified confound.**
+  Balise's stream tables are TimescaleDB hypertables (chunk routing on every
+  insert); Phare's are plain Postgres tables. Some of the gap is that, not the
+  application. Making this apples-to-apples would mean adding TimescaleDB to
+  Phare purely to be slower, which is not a thing worth building.
+- **The insert paths differ by design.** pgx `CopyFrom` versus SQLAlchemy ORM
+  `add_all`. This is the intended comparison — "no ORM" is a stated design
+  choice — but it is a library choice, not a language verdict.
+- **The client shares the box** with both servers and both databases, so it
+  competes for CPU and every absolute number is lower than a two-box setup would
+  give. Ratios are more trustworthy than absolutes.
+- **Pool sizes are not matched**: Phare uses a 16-connection pgx pool; Balise
+  uses SQLAlchemy's default async pool. Both were left at their own defaults
+  rather than tuned, in either direction.
+- **Balise is measured at both 1 and 4 uvicorn workers.** One worker is its
+  documented posture; four is a fairer fight, and it is the four-worker numbers
+  that appear in the batch-size sweep.
+- **Five runs is enough to see that a difference is inside the noise, and not
+  enough to resolve a small one.** Treat any gap under about 20 % as unproven.
 
 ### Reproducing
 
@@ -242,15 +359,25 @@ mkdir -p /tmp/pb/spool /tmp/pb/blobs
 API_KEY=bench BLOB_BACKEND=local BLOB_SPOOL_ROOT=/tmp/pb/spool BLOB_LOCAL_ROOT=/tmp/pb/blobs \
   .venv/bin/uvicorn app.main:app --port 8091 --workers 4 &
 
-# the sweep
+# reset both sides first: an insert benchmark against a table full of test data
+# measures autovacuum as much as it measures the server
+docker exec phare-db-1 psql -U phare -c \
+  "TRUNCATE poses, imu_samples, frame_meta, ttc_estimates, fpga_metrics, ingest_batches, runs RESTART IDENTITY CASCADE"
+docker exec phare-db-1 psql -U phare -c "VACUUM FULL ANALYZE"
+
+# the sweep — five runs per configuration, then mean ± stddev over them
 cd ../phare && go build -o bin-loadgen ./scripts/loadgen
-./bin-loadgen -target http://127.0.0.1:8090 -api-key phare-dev-key \
-  -concurrency 8 -batch-size 50 -warmup 3s -duration 20s -label phare-c8
-./bin-loadgen -target http://127.0.0.1:8091 -api-key bench \
-  -concurrency 8 -batch-size 50 -warmup 3s -duration 20s -label balise-c8
+for n in 1 2 3 4 5; do
+  ./bin-loadgen -target http://127.0.0.1:8090 -api-key phare-dev-key \
+    -concurrency 8 -batch-size 50 -warmup 3s -duration 20s -label phare-c8 > phare-c8-$n.json
+  ./bin-loadgen -target http://127.0.0.1:8091 -api-key bench \
+    -concurrency 8 -batch-size 50 -warmup 3s -duration 20s -label balise-c8 > balise-c8-$n.json
+done
 ```
 
-Then drop the scratch database and stop both servers.
+Then drop the scratch database and stop both servers. Run the sweep with nothing
+else on the machine: an earlier attempt at this table was invalidated by a `go
+test` run sharing Phare's Postgres.
 
 ## License
 

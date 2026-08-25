@@ -3,23 +3,59 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
+	"mime"
 	"net/http"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
 
 	"github.com/b-rine/phare/internal/store"
 	"github.com/b-rine/phare/internal/validate"
 )
 
-const maxBodyBytes = 64 << 20
+const (
+	// DefaultMaxBodyBytes bounds a single request body. The reference
+	// implementation has no JSON body limit at all, so this is a Phare hardening
+	// choice rather than contract: an unbounded read is a denial-of-service
+	// surface, and 64 MiB is far above anything the contract's clients send.
+	// Configurable through MAX_BODY_BYTES.
+	DefaultMaxBodyBytes = 64 << 20
+
+	// DefaultReadLimit caps a read-back that names no `limit`. Without it a
+	// single authenticated GET materialises an entire run twice — once as row
+	// maps, once as the marshalled response.
+	//
+	// It is deliberately the same number as the largest `limit` a caller may ask
+	// for, so the rule is simply "never more than this, whether or not you ask"
+	// rather than a second, lower threshold to remember. A run long enough to
+	// exceed it — 250 s of IMU at 200 Hz — has to page with t_start/t_end.
+	DefaultReadLimit = 50000
+)
+
+// errBodyTooLarge is the one error the API answers with 413 rather than 422.
+var errBodyTooLarge = errors.New("request body too large")
 
 type Server struct {
 	Store  *store.Store
 	APIKey string
 	Log    *slog.Logger
+
+	// MaxBodyBytes overrides DefaultMaxBodyBytes when non-zero.
+	MaxBodyBytes int64
+}
+
+func (s *Server) maxBody() int64 {
+	if s.MaxBodyBytes > 0 {
+		return s.MaxBodyBytes
+	}
+	return DefaultMaxBodyBytes
 }
 
 // Handler wires every route. Auth is applied per-route rather than as a
@@ -37,14 +73,13 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("PATCH /runs/{run_id}", s.auth(http.HandlerFunc(s.updateRun)))
 
 	for _, spec := range Streams {
-		spec := spec
 		mux.Handle("POST /runs/{run_id}/"+spec.Name, s.auth(http.HandlerFunc(
 			func(w http.ResponseWriter, r *http.Request) { s.ingest(w, r, spec) })))
 		mux.Handle("GET /runs/{run_id}/"+spec.Name, s.auth(http.HandlerFunc(
 			func(w http.ResponseWriter, r *http.Request) { s.readStream(w, r, spec) })))
 	}
 
-	return jsonErrors(mux)
+	return s.logRequests(jsonErrors(mux))
 }
 
 // jsonErrors rewrites the plain-text bodies net/http writes for an unmatched
@@ -62,13 +97,24 @@ type errorBodyWriter struct {
 	rewriting bool
 }
 
+// Unwrap lets http.ResponseController reach the real writer, so wrapping does
+// not silently disable Flush, Hijack or SetWriteDeadline for anything below.
+func (w *errorBodyWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// WriteHeader replaces net/http's own text/plain 404 and 405 bodies and leaves
+// a handler's alone. The discriminator is the Content-Type the caller already
+// set: `http.Error`, which is what ServeMux uses for both, sets text/plain
+// before this runs, and every Phare handler sets application/json. A
+// ResponseWriter has no other way to tell the two apart.
 func (w *errorBodyWriter) WriteHeader(status int) {
-	if status == http.StatusNotFound || status == http.StatusMethodNotAllowed {
+	notOurs := w.Header().Get("Content-Type") != "application/json"
+	if notOurs && (status == http.StatusNotFound || status == http.StatusMethodNotAllowed) {
 		w.rewriting = true
 		w.Header().Set("Content-Type", "application/json")
-		w.ResponseWriter.WriteHeader(status)
 		body, _ := json.Marshal(map[string]string{"detail": http.StatusText(status)})
-		w.ResponseWriter.Write(body)
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		w.ResponseWriter.WriteHeader(status)
+		_, _ = w.ResponseWriter.Write(body)
 		return
 	}
 	w.ResponseWriter.WriteHeader(status)
@@ -79,6 +125,45 @@ func (w *errorBodyWriter) Write(b []byte) (int, error) {
 		return len(b), nil
 	}
 	return w.ResponseWriter.Write(b)
+}
+
+// logRequests records one line per request. It deliberately logs no headers:
+// the API key travels in one.
+func (s *Server) logRequests(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rec := &statusWriter{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		s.Log.Info("request",
+			"method", r.Method,
+			"path", r.URL.Path,
+			"status", rec.status,
+			"bytes", rec.written,
+			"duration_ms", float64(time.Since(start).Microseconds())/1000)
+	})
+}
+
+type statusWriter struct {
+	http.ResponseWriter
+	status  int
+	written int
+	wrote   bool
+}
+
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *statusWriter) WriteHeader(status int) {
+	if !w.wrote {
+		w.status, w.wrote = status, true
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *statusWriter) Write(b []byte) (int, error) {
+	w.wrote = true
+	n, err := w.ResponseWriter.Write(b)
+	w.written += n
+	return n, err
 }
 
 func (s *Server) auth(next http.Handler) http.Handler {
@@ -100,38 +185,84 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	w.Write(payload)
+	_, _ = w.Write(payload)
 }
 
 func writeDetail(w http.ResponseWriter, status int, detail string) {
 	writeJSON(w, status, map[string]string{"detail": detail})
 }
 
-// fail renders a validation failure as 422 and anything else as 500. Store
-// errors that mean "no such run" are turned into 404 by the caller.
-func (s *Server) fail(w http.ResponseWriter, err error) {
+// fail renders a validation failure as 422, an oversized body as 413, and
+// anything else as 500. Store errors that mean "no such run" are turned into
+// 404 by the caller.
+func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
 	var verr *validate.Error
 	if errors.As(err, &verr) {
 		writeDetail(w, http.StatusUnprocessableEntity, verr.Msg)
+		return
+	}
+	if errors.Is(err, errBodyTooLarge) {
+		writeDetail(w, http.StatusRequestEntityTooLarge, err.Error())
 		return
 	}
 	if errors.Is(err, store.ErrRunNotFound) {
 		writeDetail(w, http.StatusNotFound, "run not found")
 		return
 	}
-	s.Log.Error("request failed", "error", err)
+	// A caller that hung up is not a server fault; at ERROR it would drown the
+	// ones that are.
+	if errors.Is(err, context.Canceled) || errors.Is(r.Context().Err(), context.Canceled) {
+		s.Log.Info("request abandoned by client", "path", r.URL.Path)
+		writeDetail(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	s.Log.Error("request failed", "error", err, "path", r.URL.Path)
 	writeDetail(w, http.StatusInternalServerError, "internal error")
 }
 
-// readBody decodes a request body that must be a JSON object. Every decode
-// failure is a 422: encoding/json already refuses the bare NaN/Infinity tokens
-// and rejects out-of-range literals like 1e999, so this one branch covers the
-// whole non-finite rule at the wire boundary.
-func readBody(r *http.Request, dst any) error {
-	raw, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes))
+// readBody decodes a request body that must be a JSON object.
+//
+// Four things are checked before the decode, each closing a hole the decode
+// itself does not:
+//
+//   - the body is bounded, and exceeding the bound is a 413 rather than a
+//     silently truncated body reported as malformed JSON;
+//   - a declared media type must be JSON, because the reference implementation
+//     hands a body with any other type to its validator as raw bytes and 422s;
+//   - the body is valid UTF-8 and carries no unpaired surrogate escape, because
+//     encoding/json substitutes U+FFFD for either rather than failing, which
+//     stores a value the caller never sent and makes a jsonb column a 500;
+//   - the top-level value is an object, since `null` decodes into a map without
+//     error and would otherwise be an empty, successful PATCH.
+//
+// Every remaining decode failure is a 422: encoding/json already refuses the
+// bare NaN/Infinity tokens and rejects out-of-range literals like 1e999, so that
+// one branch covers the whole non-finite rule at the wire boundary.
+func (s *Server) readBody(w http.ResponseWriter, r *http.Request, dst any) error {
+	if err := checkContentType(r.Header.Get("Content-Type")); err != nil {
+		return err
+	}
+
+	limited := http.MaxBytesReader(w, r.Body, s.maxBody())
+	raw, err := io.ReadAll(limited)
 	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			return errBodyTooLarge
+		}
 		return &validate.Error{Msg: "request body could not be read"}
 	}
+
+	if !utf8.Valid(raw) {
+		return &validate.Error{Msg: "request body is not valid UTF-8"}
+	}
+	if err := validate.NoLoneSurrogates(raw); err != nil {
+		return err
+	}
+	if bytes.IndexByte(bytes.TrimLeft(raw, " \t\r\n"), '{') != 0 {
+		return &validate.Error{Msg: "request body must be a JSON object"}
+	}
+
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	if err := dec.Decode(dst); err != nil {
@@ -143,13 +274,31 @@ func readBody(r *http.Request, dst any) error {
 	return nil
 }
 
+// checkContentType mirrors what the reference implementation does: an absent
+// Content-Type is parsed as JSON, and any declared type that is not
+// application/json (or a +json suffix) never reaches the JSON parser at all,
+// which its validator reports as a 422.
+func checkContentType(value string) error {
+	if value == "" {
+		return nil
+	}
+	mediaType, _, err := mime.ParseMediaType(value)
+	if err != nil {
+		return &validate.Error{Msg: "Content-Type is malformed"}
+	}
+	if mediaType == "application/json" || strings.HasSuffix(mediaType, "+json") {
+		return nil
+	}
+	return &validate.Error{Msg: `Content-Type must be application/json`}
+}
+
 // runIDFromPath applies the reference implementation's rule: a run id too wide
 // for its `integer` column names no run, so it is a 404 rather than a 422 —
 // indistinguishable from any other absent run.
 func (s *Server) runIDFromPath(w http.ResponseWriter, r *http.Request) (int32, bool) {
 	id, representable, err := validate.ParseInt32Path(r.PathValue("run_id"))
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return 0, false
 	}
 	if !representable {

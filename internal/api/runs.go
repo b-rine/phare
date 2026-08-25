@@ -18,38 +18,38 @@ type runCreateBody struct {
 
 func (s *Server) createRun(w http.ResponseWriter, r *http.Request) {
 	var body runCreateBody
-	if err := readBody(r, &body); err != nil {
-		s.fail(w, err)
+	if err := s.readBody(w, r, &body); err != nil {
+		s.fail(w, r, err)
 		return
 	}
 
 	if body.Platform == nil {
-		s.fail(w, &validate.Error{Msg: "platform is required"})
+		s.fail(w, r, &validate.Error{Msg: "platform is required"})
 		return
 	}
 	if err := validate.Text("platform", *body.Platform); err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	if body.SourceType == nil || (*body.SourceType != "real" && *body.SourceType != "sim") {
-		s.fail(w, &validate.Error{Msg: `source_type must be one of "real", "sim"`})
+		s.fail(w, r, &validate.Error{Msg: `source_type must be one of "real", "sim"`})
 		return
 	}
 	if body.GitCommit != nil {
 		if err := validate.Text("git_commit", *body.GitCommit); err != nil {
-			s.fail(w, err)
+			s.fail(w, r, err)
 			return
 		}
 	}
 	configJSON, err := validate.JSONObject("config_json", body.ConfigJSON)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 
 	run, err := s.Store.CreateRun(r.Context(), *body.Platform, *body.SourceType, configJSON, body.GitCommit)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, run)
@@ -65,8 +65,8 @@ func (s *Server) updateRun(w http.ResponseWriter, r *http.Request) {
 	// "explicitly null" must differ: absent leaves the column alone, null clears
 	// it. A struct with pointer fields collapses both into nil.
 	var body map[string]json.RawMessage
-	if err := readBody(r, &body); err != nil {
-		s.fail(w, err)
+	if err := s.readBody(w, r, &body); err != nil {
+		s.fail(w, r, err)
 		return
 	}
 
@@ -76,7 +76,7 @@ func (s *Server) updateRun(w http.ResponseWriter, r *http.Request) {
 		// silently mean false. mark_ended is a non-nullable bool with a
 		// default, not an optional.
 		if err := json.Unmarshal(raw, &update.MarkEnded); err != nil || string(raw) == "null" {
-			s.fail(w, &validate.Error{Msg: "mark_ended must be a boolean"})
+			s.fail(w, r, &validate.Error{Msg: "mark_ended must be a boolean"})
 			return
 		}
 	}
@@ -85,7 +85,7 @@ func (s *Server) updateRun(w http.ResponseWriter, r *http.Request) {
 		if string(raw) != "null" {
 			pose, err := groundTruthPose(raw)
 			if err != nil {
-				s.fail(w, err)
+				s.fail(w, r, err)
 				return
 			}
 			update.GroundTruthEndPose = pose
@@ -98,7 +98,7 @@ func (s *Server) updateRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, run)

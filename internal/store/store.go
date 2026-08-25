@@ -44,9 +44,30 @@ func (s *Store) Close() { s.Pool.Close() }
 // implementation of a schema that already has a migration history elsewhere
 // does not need one of its own.
 func (s *Store) ApplySchema(ctx context.Context) error {
-	_, err := s.Pool.Exec(ctx, schemaSQL)
+	conn, err := s.Pool.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Release()
+
+	// CREATE ... IF NOT EXISTS is not a concurrent-migration lock: two processes
+	// booting against the same fresh database can both pass the existence check
+	// and then collide in the catalogue. A session advisory lock serialises the
+	// DDL so any number of simultaneous first boots is safe.
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock($1)`, schemaLockKey); err != nil {
+		return err
+	}
+	defer func() {
+		_, _ = conn.Exec(context.WithoutCancel(ctx), `SELECT pg_advisory_unlock($1)`, schemaLockKey)
+	}()
+
+	_, err = conn.Exec(ctx, schemaSQL)
 	return err
 }
+
+// schemaLockKey is an arbitrary constant; it only has to be stable and not
+// collide with another application's advisory locks on the same database.
+const schemaLockKey int64 = 0x7048415245534348
 
 type Run struct {
 	ID                     int32      `json:"id"`
@@ -140,8 +161,9 @@ func (s *Store) IngestBatch(ctx context.Context, spec StreamSpec, runID int32, b
 		return false, err
 	}
 	// A rollback after a successful commit is a no-op, so this is safe
-	// unconditionally and guarantees no path leaks a claim.
-	defer tx.Rollback(ctx)
+	// unconditionally and guarantees no path leaks a claim — and its error is
+	// therefore never interesting.
+	defer func() { _ = tx.Rollback(ctx) }()
 
 	var exists int
 	err = tx.QueryRow(ctx, `SELECT 1 FROM runs WHERE id = $1`, runID).Scan(&exists)
@@ -178,7 +200,7 @@ func (s *Store) IngestBatch(ctx context.Context, spec StreamSpec, runID int32, b
 // ReadStream is the conformance read-back: Mirage's live tests prove a
 // duplicate batch inserted nothing by counting rows through this. Ordered by
 // ascending t, matching the reference implementation.
-func (s *Store) ReadStream(ctx context.Context, spec StreamSpec, runID int32, tStart, tEnd *float64, limit *int32) ([]map[string]any, error) {
+func (s *Store) ReadStream(ctx context.Context, spec StreamSpec, runID int32, tStart, tEnd *float64, limit int32) ([]map[string]any, error) {
 	var exists int
 	err := s.Pool.QueryRow(ctx, `SELECT 1 FROM runs WHERE id = $1`, runID).Scan(&exists)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -193,13 +215,14 @@ func (s *Store) ReadStream(ctx context.Context, spec StreamSpec, runID int32, tS
 	// the driver decode it to a map would reorder keys and renormalise numbers.
 	selected := make([]string, len(cols))
 	for i, c := range cols {
+		quoted := pgx.Identifier{c}.Sanitize()
 		if spec.JSONColumns[c] {
-			selected[i] = c + "::text"
+			selected[i] = quoted + "::text"
 			continue
 		}
-		selected[i] = c
+		selected[i] = quoted
 	}
-	sql := fmt.Sprintf(`SELECT %s FROM %s WHERE run_id = $1`, join(selected), spec.Table)
+	sql := fmt.Sprintf(`SELECT %s FROM %s WHERE run_id = $1`, join(selected), pgx.Identifier{spec.Table}.Sanitize())
 	args := []any{runID}
 	if tStart != nil {
 		args = append(args, *tStart)
@@ -209,11 +232,12 @@ func (s *Store) ReadStream(ctx context.Context, spec StreamSpec, runID int32, tS
 		args = append(args, *tEnd)
 		sql += fmt.Sprintf(" AND t <= $%d", len(args))
 	}
-	sql += " ORDER BY t"
-	if limit != nil {
-		args = append(args, *limit)
-		sql += fmt.Sprintf(" LIMIT $%d", len(args))
-	}
+	// `t` alone is not a total order — ties are common, since t is a client
+	// clock — so ORDER BY t with a LIMIT would return an arbitrary subset and two
+	// identical requests could disagree. `id` breaks every tie.
+	sql += " ORDER BY t, id"
+	args = append(args, limit)
+	sql += fmt.Sprintf(" LIMIT $%d", len(args))
 
 	rows, err := s.Pool.Query(ctx, sql, args...)
 	if err != nil {

@@ -1,0 +1,48 @@
+run:
+  timeout: 5m
+
+linters:
+  enable:
+    - errcheck
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+    - bodyclose
+    - errorlint
+    - gocritic
+    - gosec
+    - misspell
+    - nilerr
+    - revive
+    - unconvert
+    - unparam
+    - wastedassign
+    - whitespace
+
+linters-settings:
+  gosec:
+    excludes:
+      # The read-back SELECT is assembled from a compile-time StreamSpec, never
+      # from request data; the only caller-supplied values are bound parameters.
+      - G201
+      - G202
+      # The load generator and the soak harness want a *seeded, reproducible*
+      # PRNG. crypto/rand is the wrong tool for a benchmark, not the safe one.
+      - G404
+  revive:
+    rules:
+      - name: exported
+        disabled: true
+
+issues:
+  exclude-rules:
+    - path: _test\.go
+      linters:
+        - errcheck
+        - gosec
+        # Test helpers are parameterised by stream on purpose: covering a new
+        # stream should not require a new helper.
+        - unparam
+  max-issues-per-linter: 0
+  max-same-issues: 0
