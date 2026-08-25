@@ -1,0 +1,5 @@
+.env
+/phare
+/bin/
+*.log
+bench-results/
