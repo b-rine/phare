@@ -1,0 +1,257 @@
+# Phare
+
+Phare is a Go implementation of the idempotent-batch telemetry ingest contract that [`balise`](https://github.com/b-rine/balise) also implements, and that [`mirage`](https://github.com/b-rine/mirage) targets. It is not a rewrite of Balise and shares none of its code — it is a **second, independent implementation of a documented contract**, built to find out whether that contract was actually implementation-agnostic or just a description of one service.
+
+Full design rationale and the pre-implementation review: [`docs/PLAN.md`](./docs/PLAN.md).
+
+## Why this exists
+
+Balise's ingest API was designed generically, and Mirage was written to speak "the generic ingest contract" rather than to speak Balise. But a contract with one implementation is an untested claim. Every assumption Balise happened to make is indistinguishable from a requirement, because nothing has ever had to disagree with it.
+
+Phare is the disagreement. It is written in a different language, on a different HTTP stack, with a different database driver, no ORM, and plain PostgreSQL instead of TimescaleDB — and then Mirage's existing conformance suite is pointed at it, **unchanged**. What survives that is contract. What doesn't was a Balise implementation detail wearing a contract's clothes.
+
+Two things came out of it, both real:
+
+- **`GET /runs/{id}/{stream}` was missing from the contract document.** Mirage's live conformance tests prove the idempotency guarantee by reading a stream back and counting rows. A backend implementing only the three documented write routes cannot pass Mirage's own suite, however correct its ingest is.
+- **The run id comes back as `id`, not `run_id`.** The document's `→ run_id` arrow described the value and read like the field name. Mirage's client does `resp.json()["id"]`.
+
+Both are now fixed in Mirage's `MIRAGE_OVERVIEW.md`, along with the response shapes and the duplicate-is-a-202-not-a-409 rule that were also undocumented.
+
+**What it is not.** Not a fork of Balise, not a replacement for it, and not a general telemetry backend. It implements the ingest path and the read-back its conformance suite needs — nothing else. See [Scope](#scope).
+
+## Where it fits
+
+| Project | Relationship |
+| --- | --- |
+| [`balise`](https://github.com/b-rine/balise) | The reference implementation. Phare matches its ingest semantics field for field; the differences are listed below and are all deliberate. |
+| [`mirage`](https://github.com/b-rine/mirage) | The conformance authority. Its suite is what decides whether Phare implements the contract, and it runs against both backends with only the target URL changed. |
+
+## The two decisions that matter
+
+**Idempotent batched writes.** Every ingest batch carries a client-generated `batch_id` (a UUID), assigned once and never regenerated on retry. A small `ingest_batches` ledger table decides acceptance:
+
+```sql
+INSERT INTO ingest_batches (run_id, stream, batch_id)
+VALUES ($1, $2, $3)
+ON CONFLICT (run_id, stream, batch_id) DO NOTHING
+RETURNING batch_id
+```
+
+A returned row means the batch is new and its records get inserted in the same transaction. No returned row means it was already processed, so nothing is written and the response is still a success — `202 {"status": "duplicate"}` instead of `202 {"status": "accepted"}`. That is what makes it safe for a capture device to buffer a batch through a network drop and blindly resend it.
+
+The claim *is* the decision, not a `SELECT` followed by an `INSERT`, which would race. Under READ COMMITTED, a second claimant of the same key blocks on the winner's uncommitted row and then sees zero rows — so no application-level retry or advisory lock is involved. `internal/api/ledger_test.go` fires 24 concurrent writers at one `batch_id` and asserts exactly one `accepted`, 23 `duplicate`, and exactly one batch worth of rows.
+
+A rejected batch leaves no ledger row either. Every record is validated before the transaction opens, and any in-transaction failure rolls the claim back with the records — so a client that fixes its payload and resends under the same `batch_id` is accepted rather than being told "duplicate" and silently losing the batch.
+
+**Timestamp policy.** `t` is a monotonic offset in seconds from the start of the run, never wall-clock. `runs.started_at` holds the one wall-clock timestamp; anything needing absolute time computes `started_at + t`. **A negative `t` is legal** — a record can predate the instant `started_at` was stamped — and so is an out-of-order `t`. What is *not* legal is a non-finite one: `NaN`, `±Infinity` and out-of-range literals like `1e999` are rejected with `422` everywhere they can appear, including nested inside `config_json`, `cov_json` and `bbox_json`, because a stored non-finite value serialises to a bare `NaN` token that is not valid JSON. For the same round-trip reason, text fields reject the NUL character and integers are bounded to the width of the column they fill.
+
+## Running locally
+
+```bash
+docker compose up -d --wait db      # postgres:16 on host port 5438
+go build -o phare ./cmd/phare
+./phare                             # listens on :8090
+```
+
+The schema is embedded and applied idempotently at boot, so there is no separate migration step.
+
+```bash
+curl http://localhost:8090/health   # {"status":"ok"}, no API key
+```
+
+Every other route requires `X-API-Key` matching `API_KEY`.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `DATABASE_URL` | `postgres://phare:phare@localhost:5438/phare` | Postgres connection. |
+| `API_KEY` | `phare-dev-key` | Required in `X-API-Key` on every route except `/health`. Development default only. |
+| `ADDR` | `:8090` | Listen address. |
+| `DB_MAX_CONNS` | `16` | pgx pool size. |
+
+## Usage
+
+```bash
+# open a run
+RUN=$(curl -s -X POST http://localhost:8090/runs \
+  -H "X-API-Key: phare-dev-key" -H "Content-Type: application/json" \
+  -d '{"platform":"jetson-orin-nano","source_type":"real"}' | jq -r .id)
+
+# write a batch — reuse batch_id verbatim on every retry
+curl -X POST http://localhost:8090/runs/$RUN/poses \
+  -H "X-API-Key: phare-dev-key" -H "Content-Type: application/json" \
+  -d '{
+        "batch_id": "3f0f0a5e-2b31-4e6a-9a0f-9a0f3f0f0a5e",
+        "records": [
+          {"seq": 0, "t": 0.00, "x": 0.0, "y": 0.0, "z": 0.0, "qw": 1, "qx": 0, "qy": 0, "qz": 0},
+          {"seq": 1, "t": 0.05, "x": 0.1, "y": 0.0, "z": 0.0, "qw": 1, "qx": 0, "qy": 0, "qz": 0}
+        ]
+      }'                                    # 202 {"status":"accepted"}; replaying it → "duplicate"
+
+# read it back, and close the run
+curl -H "X-API-Key: phare-dev-key" "http://localhost:8090/runs/$RUN/poses?t_start=0&t_end=30"
+curl -X PATCH "http://localhost:8090/runs/$RUN" \
+  -H "X-API-Key: phare-dev-key" -H "Content-Type: application/json" \
+  -d '{"mark_ended": true, "ground_truth_end_pose_json": {"x": 12.0, "y": 0.5, "z": 0.0}}'
+```
+
+## API surface
+
+```
+GET   /health                              # no API key required
+
+POST  /runs                                # 201, returns the full run record; the id is `id`
+PATCH /runs/{id}                           # 200; mark_ended, ground_truth_end_pose_json
+
+POST  /runs/{id}/poses                     # 202 {"status":"accepted"|"duplicate"}
+POST  /runs/{id}/imu
+POST  /runs/{id}/frames
+POST  /runs/{id}/ttc
+POST  /runs/{id}/fpga_metrics
+
+GET   /runs/{id}/{stream}?t_start=&t_end=&limit=    # read-back, ordered by ascending t
+```
+
+`PATCH` distinguishes absent from null: omitting `ground_truth_end_pose_json` leaves it unchanged, an explicit `null` clears it, and an object replaces it.
+
+## Scope
+
+**In scope:** the ingest path above, the idempotency ledger, the validation rules, and the raw read-back Mirage's conformance suite needs.
+
+**Deliberately out of scope**, and why:
+
+- **Query and downsampling API.** No `bucket_seconds`/`agg`, no cross-run `GET /ttc` filter, no `GET /runs` listing, no `GET /runs/{id}/summary`. None of it is part of the ingest contract, and Balise already has it.
+- **Blob storage.** No `PUT/GET/HEAD /blobs/{ref}`. Consequently `POST /runs/{id}/frames` validates that `blob_ref` matches `^sha256:[0-9a-f]{64}$` but **does not check that the blob exists**, where Balise returns `422 {"detail":{"missing_blob_refs":[...]}}`. This is the one real behavioural difference on the ingest path. Implementing the check faithfully without a blob store would mean every frame batch fails, which is strictly worse than not implementing it. Mirage generates no frames, so nothing in the conformance suite touches this.
+- **TimescaleDB.** Balise's stream tables are hypertables partitioned on `received_at`. That is a *storage* policy for chunking and retention, not part of the contract — nothing observable through the API depends on it — so Phare uses plain `postgres:16` tables. It is also a benchmark confound, disclosed below.
+- **Web UI, Grafana, ingest client library.**
+
+One more known difference: a `422` body here is `{"detail": "<message>"}`, a string. Balise's is `{"detail": [{type, loc, msg, input}, ...]}` — Pydantic's internal error representation. The status codes are identical, and the status code is the contract; the body of a 4xx is not. Mirage reads neither.
+
+## Conformance
+
+The gate is Mirage's suite, unchanged, with only the target URL and key changed:
+
+```bash
+# with Phare running on :8090
+cd ../mirage
+MIRAGE_TEST_BALISE_URL=http://127.0.0.1:8090 \
+MIRAGE_TEST_BALISE_API_KEY=phare-dev-key \
+.venv/bin/pytest -q
+```
+
+```
+........................................................................ [ 55%]
+.........................................................                [100%]
+129 passed in 5.15s
+```
+
+All 129 pass, including the three env-gated live tests that only run against a real instance (`3 passed in 2.81s` when run alone) — the ones asserting that a duplicate-batch scenario produces no extra rows, that a network-drop scenario delivers complete data, and that a late-delivered batch still lands exactly once.
+
+Then a full scenario through Mirage's CLI, which drives retries, duplicate resends and fault injection over a real socket:
+
+```bash
+.venv/bin/mirage run scenarios/network-flaky-loop.yaml \
+  --target http://127.0.0.1:8090 --api-key phare-dev-key --seed 42
+```
+
+```
+Run 56 complete: 5401 pose records, 36001 imu records sent;
+faults triggered: duplicate_batch x1, network_drop x3; no unrecovered errors.
+```
+
+Verified in the database afterwards: 5401 pose rows, 36001 IMU rows, 830 ledger entries, **0 duplicate `t` values**, run correctly ended.
+
+## Tests
+
+```bash
+docker compose up -d --wait db
+go test -race ./...
+```
+
+```
+ok  	github.com/b-rine/phare/internal/api	2.696s
+```
+
+15 top-level tests and 55 subtests, all against the real Postgres on 5438 — there is no in-memory substitute worth having, because the ledger's guarantee is a Postgres unique-index guarantee and a fake would only prove the fake. They cover the ledger under 24-way concurrency (same `batch_id` and distinct `batch_id`s), the "rejected batch leaves no claim" property, the full validation matrix per stream, `PATCH`'s absent/null/present semantics, and that routing precedes authentication so an unknown path is a 404 rather than a 401.
+
+## Benchmark
+
+One load generator (`scripts/loadgen`), one machine, both servers and both databases on that same machine, PostgreSQL 16 on both sides. 20 s measured after a 3 s warmup, `poses` stream throughout.
+
+**Read the caveats before the numbers** — several of these comparisons are not apples to apples, and the interesting result is in the batch-size sweep, not the headline.
+
+### Concurrency sweep, batch size 50
+
+| Target | Conc. | batches/s | records/s | p50 | p95 | p99 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Phare | 1 | **38.3** | **1 914** | 22.6 ms | 40.8 ms | 104.7 ms |
+| Balise (1 worker) | 1 | 18.1 | 906 | 48.7 ms | 84.2 ms | 149.2 ms |
+| Phare | 8 | **138.6** | **6 929** | 49.7 ms | 95.1 ms | 197.5 ms |
+| Balise (1 worker) | 8 | 53.8 | 2 692 | 145.3 ms | 211.3 ms | 287.8 ms |
+| Balise (4 workers) | 8 | 72.6 | 3 632 | 89.9 ms | 230.3 ms | 424.0 ms |
+| Phare | 32 | **217.7** | **10 885** | 137.1 ms | 232.4 ms | 455.5 ms |
+| Balise (1 worker) | 32 | 52.0 | 2 600 | 576.8 ms | 1161.9 ms | 2085.3 ms |
+| Balise (4 workers) | 32 | 148.7 | 7 434 | 203.0 ms | 367.0 ms | 511.3 ms |
+
+Zero errors in every run.
+
+### Batch-size sweep, concurrency 8 — the honest part
+
+| Target | Batch size | batches/s | records/s | p50 | p99 |
+| --- | --- | --- | --- | --- | --- |
+| Balise (4 workers) | 1 | **146.6** | **146.6** | 49.1 ms | 127.7 ms |
+| Phare | 1 | 144.1 | 144.1 | 49.3 ms | 204.5 ms |
+| Balise (4 workers) | 500 | 20.8 | 10 377 | 351.8 ms | 922.9 ms |
+| Phare | 500 | **32.0** | **16 022** | 208.5 ms | 797.0 ms |
+
+**At batch size 1, Go does not win.** Balise is marginally ahead on throughput (146.6 vs 144.1 batches/s, ~1.7%, within run-to-run noise) and has a better p99. With one record per request there is nothing to batch: the cost is one HTTP round trip plus one transaction, and both stacks pay it identically. Phare's advantage is entirely in the per-record insert path (`COPY` via pgx versus SQLAlchemy's per-row INSERTs), and it grows with batch size. That is a *design* difference — no ORM — far more than a language one.
+
+### Is it just "Go uses every core"?
+
+No. Pinning the Phare server to a single core with `GOMAXPROCS=1` costs it almost nothing:
+
+| Target | Conc. | batches/s | records/s |
+| --- | --- | --- | --- |
+| Phare, all 12 cores | 32 | 217.7 | 10 885 |
+| Phare, `GOMAXPROCS=1` | 32 | 212.8 | 10 641 |
+
+At 2 % difference the server is not CPU-bound; it is waiting on Postgres. So the gap over Balise is not a core-count artefact — but by the same token it is not evidence of Go being a faster language either. It is evidence about the write path.
+
+### Caveats
+
+- **The storage layers differ, and this is the largest unquantified confound.** Balise's stream tables are TimescaleDB hypertables (chunk routing on every insert); Phare's are plain Postgres tables. Some of the gap is that, not the application. Making this apples-to-apples would mean adding TimescaleDB to Phare purely to be slower, which is not a thing worth building.
+- **The insert paths differ by design.** pgx `CopyFrom` versus SQLAlchemy ORM `add_all`. This is the intended comparison — "no ORM" is a stated design choice — but it is a library choice, not a language verdict.
+- **The client shares the box** with both servers and both databases, so it competes for CPU and every absolute number is lower than a two-box setup would give. Ratios are more trustworthy than absolutes.
+- **Pool sizes are not matched**: Phare uses a 16-connection pgx pool; Balise uses SQLAlchemy's default async pool. Both were left at their own defaults rather than tuned, in either direction.
+- **Balise is measured at both 1 and 4 uvicorn workers.** One worker is its documented posture; four is a fairer fight, and it is the four-worker numbers that appear in the batch-size sweep.
+- Single machine, single run per configuration, no repetition or confidence intervals. Treat ~5 % differences as noise.
+
+### Reproducing
+
+```bash
+# Phare
+docker compose up -d --wait db
+go build -o phare ./cmd/phare && ./phare &
+
+# Balise, on a scratch database on its own Postgres
+docker exec balise-db-1 psql -U balise -c "CREATE DATABASE phare_bench"
+cd ../balise && export DATABASE_URL="postgresql+asyncpg://balise:balise@localhost:5432/phare_bench"
+.venv/bin/python -m alembic upgrade 0002
+.venv/bin/python -m alembic stamp 0003
+.venv/bin/python -m alembic upgrade 0004
+mkdir -p /tmp/pb/spool /tmp/pb/blobs
+API_KEY=bench BLOB_BACKEND=local BLOB_SPOOL_ROOT=/tmp/pb/spool BLOB_LOCAL_ROOT=/tmp/pb/blobs \
+  .venv/bin/uvicorn app.main:app --port 8091 --workers 4 &
+
+# the sweep
+cd ../phare && go build -o bin-loadgen ./scripts/loadgen
+./bin-loadgen -target http://127.0.0.1:8090 -api-key phare-dev-key \
+  -concurrency 8 -batch-size 50 -warmup 3s -duration 20s -label phare-c8
+./bin-loadgen -target http://127.0.0.1:8091 -api-key bench \
+  -concurrency 8 -batch-size 50 -warmup 3s -duration 20s -label balise-c8
+```
+
+Then drop the scratch database and stop both servers.
+
+## License
+
+[MIT](./LICENSE) © Brian Nguyen

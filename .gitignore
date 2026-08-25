@@ -1,5 +1,6 @@
 .env
 /phare
+/bin-loadgen
 /bin/
 *.log
 bench-results/
