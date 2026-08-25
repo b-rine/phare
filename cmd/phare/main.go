@@ -32,16 +32,18 @@ func run(log *slog.Logger) error {
 	dsn := env("DATABASE_URL", "postgres://phare:phare@localhost:5438/phare")
 	apiKey := env("API_KEY", "phare-dev-key")
 	addr := env("ADDR", ":8090")
-	maxConns, err := intEnv("DB_MAX_CONNS", 16)
+	// Parsed at the width of the field it fills, so the value can never need a
+	// narrowing conversion the compiler cannot see is safe.
+	maxConns, err := intEnv("DB_MAX_CONNS", 16, 32)
 	if err != nil {
 		return err
 	}
-	maxBody, err := intEnv("MAX_BODY_BYTES", api.DefaultMaxBodyBytes)
+	maxBody, err := intEnv("MAX_BODY_BYTES", api.DefaultMaxBodyBytes, 64)
 	if err != nil {
 		return err
 	}
 
-	st, err := store.Open(ctx, dsn, int32(maxConns))
+	st, err := store.Open(ctx, dsn, int32(maxConns)) //nolint:gosec // parsed at 32 bits above
 	if err != nil {
 		return err
 	}
@@ -100,14 +102,14 @@ func env(key, fallback string) string {
 
 // intEnv reads a numeric setting, refusing a malformed one at boot rather than
 // silently falling back to a value the operator did not choose.
-func intEnv(name string, def int64) (int64, error) {
+func intEnv(name string, def int64, bits int) (int64, error) {
 	raw, ok := os.LookupEnv(name)
 	if !ok || raw == "" {
 		return def, nil
 	}
-	v, err := strconv.ParseInt(raw, 10, 64)
+	v, err := strconv.ParseInt(raw, 10, bits)
 	if err != nil || v <= 0 {
-		return 0, fmt.Errorf("%s must be a positive integer, got %q", name, raw)
+		return 0, fmt.Errorf("%s must be a positive integer that fits in %d bits, got %q", name, bits, raw)
 	}
 	return v, nil
 }

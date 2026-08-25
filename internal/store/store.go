@@ -161,8 +161,9 @@ func (s *Store) IngestBatch(ctx context.Context, spec StreamSpec, runID int32, b
 		return false, err
 	}
 	// A rollback after a successful commit is a no-op, so this is safe
-	// unconditionally and guarantees no path leaks a claim.
-	defer tx.Rollback(ctx)
+	// unconditionally and guarantees no path leaks a claim — and its error is
+	// therefore never interesting.
+	defer func() { _ = tx.Rollback(ctx) }()
 
 	var exists int
 	err = tx.QueryRow(ctx, `SELECT 1 FROM runs WHERE id = $1`, runID).Scan(&exists)

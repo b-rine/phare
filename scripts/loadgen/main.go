@@ -170,7 +170,7 @@ func postBatch(client *http.Client, c config, runID int64, body []byte) (int, er
 		return 0, err
 	}
 	defer resp.Body.Close()
-	io.Copy(io.Discard, resp.Body)
+	_, _ = io.Copy(io.Discard, resp.Body)
 	return resp.StatusCode, nil
 }
 
@@ -239,5 +239,5 @@ func report(c config, res result, measured time.Duration) {
 	}
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
-	enc.Encode(out)
+	_ = enc.Encode(out)
 }
