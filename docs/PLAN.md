@@ -203,7 +203,7 @@ body `{"detail": ...}` unless stated otherwise.
 | `Content-Type` present and not `application/json` or a `+json` suffix | all POST/PATCH | 422 — the reference never hands such a body to its JSON parser |
 | Request body not valid UTF-8, or carrying an unpaired `\uD800`–`\uDFFF` escape | all POST/PATCH | 422 — `encoding/json` would silently substitute U+FFFD and store a value nobody sent |
 | Request body larger than `MAX_BODY_BYTES` (default 64 MiB) | all POST/PATCH | **413** — a Phare hardening choice, not contract; the reference has no JSON body limit |
-| `limit` omitted on the read-back `GET` | read-back `GET` | defaults to 10 000 rows — a Phare hardening choice, not contract |
+| `limit` omitted on the read-back `GET` | read-back `GET` | defaults to 50 000, the same ceiling an explicit `limit` may name — a Phare hardening choice, not contract |
 
 ### Null, absent, and required
 

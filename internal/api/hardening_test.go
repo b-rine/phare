@@ -318,7 +318,7 @@ func TestReadBackAppliesADefaultLimit(t *testing.T) {
 	h := newHarness(t)
 	runID := h.createRun()
 
-	total := h.defaultLimit + 500
+	total := h.defaultLimit + 50
 	records := make([]map[string]any, total)
 	for i := range records {
 		records[i] = map[string]any{"seq": i, "t": float64(i) * 0.001,

@@ -31,7 +31,12 @@ const (
 	// DefaultReadLimit caps a read-back that names no `limit`. Without it a
 	// single authenticated GET materialises an entire run twice — once as row
 	// maps, once as the marshalled response.
-	DefaultReadLimit = 10000
+	//
+	// It is deliberately the same number as the largest `limit` a caller may ask
+	// for, so the rule is simply "never more than this, whether or not you ask"
+	// rather than a second, lower threshold to remember. A run long enough to
+	// exceed it — 250 s of IMU at 200 Hz — has to page with t_start/t_end.
+	DefaultReadLimit = 50000
 )
 
 // errBodyTooLarge is the one error the API answers with 413 rather than 422.

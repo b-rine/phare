@@ -114,7 +114,7 @@ GET   /runs/{id}/{stream}?t_start=&t_end=&limit=    # read-back, ordered by asce
 
 `PATCH` distinguishes absent from null: omitting `ground_truth_end_pose_json` leaves it unchanged, an explicit `null` clears it, and an object replaces it.
 
-The read-back is ordered by ascending `t` and then by `id`. `t` is a client clock, so ties are ordinary, and without the tiebreaker a `limit` would return an arbitrary subset that two identical requests could disagree on. A request that names no `limit` gets 10 000 rows — see [Hardening](#hardening).
+The read-back is ordered by ascending `t` and then by `id`. `t` is a client clock, so ties are ordinary, and without the tiebreaker a `limit` would return an arbitrary subset that two identical requests could disagree on. A request that names no `limit` gets 50 000 — the same ceiling an explicit `limit` may ask for, so the rule is "never more than this, whether or not you ask" — see [Hardening](#hardening).
 
 ## Hardening
 
@@ -125,7 +125,7 @@ Three of those fixes are **deliberate divergences from the reference implementat
 | Behaviour | Phare | Balise | Why |
 | --- | --- | --- | --- |
 | Request body limit | `413` above `MAX_BODY_BYTES`, default 64 MiB | none on the JSON path (its 32 MiB limit is for blob uploads) | An unbounded read buffers an attacker-chosen body per connection. The default is the size Phare already silently truncated at, so nothing that worked before fails now — and it is configurable |
-| Read-back with no `limit` | capped at 10 000 rows | unbounded | An unlimited read materialises the whole run twice: as row maps, then as the marshalled response |
+| Read-back with no `limit` | capped at 50 000 rows, the same ceiling an explicit `limit` may name | unbounded | An unlimited read materialises the whole run twice: as row maps, then as the marshalled response |
 | Server timeouts | explicit read, write and idle timeouts | uvicorn defaults | Without a `ReadTimeout`, a client that completes its headers and then dribbles the body pins a goroutine and a socket indefinitely |
 
 Everything else the audit changed moved Phare **towards** the reference rather than away from it: a non-JSON `Content-Type` is now a `422` as FastAPI makes it, a run id outside int32 is a `404` at any width as Python's unbounded `int` makes it, and a body that is not valid UTF-8 is refused instead of being silently rewritten.

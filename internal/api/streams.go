@@ -13,7 +13,9 @@ import (
 	"github.com/b-rine/phare/internal/validate"
 )
 
-const maxReadLimit = 50000
+// maxReadLimit is the largest limit a caller may ask for, and also what they
+// get when they ask for none. See DefaultReadLimit.
+const maxReadLimit = DefaultReadLimit
 
 // Stream binds a stream's storage shape to its record decoder. The five batch
 // endpoints differ only in these two things.

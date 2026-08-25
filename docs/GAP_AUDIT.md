@@ -329,8 +329,13 @@ a reason to report it there, not to copy it.
 in the run and then marshalled the lot into a second full-size buffer. One
 authenticated request against a large run is an out-of-memory condition.
 
-**Fix.** `DefaultReadLimit = 10000` when the caller names no limit; an explicit
-`limit` up to 50 000 still works exactly as before. This is a **Phare hardening
+**Fix.** When the caller names no limit they get `DefaultReadLimit`, which is
+deliberately the *same* 50 000 an explicit `limit` may ask for — one ceiling, not
+a second lower threshold to remember. Nothing that named a limit changes.
+
+10 000 was the first choice and was wrong: Phare's own README scenario writes
+36 001 IMU rows, so the default would have silently truncated the project's
+headline example. This is a **Phare hardening
 choice, not contract** — Balise applies no default — and it is recorded as such
 in the README.
 
