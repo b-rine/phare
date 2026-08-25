@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -42,6 +43,7 @@ type config struct {
 	runs      int
 	checkTick time.Duration
 	inject    string
+	injectAt  time.Duration
 	seed      int64
 }
 
@@ -55,10 +57,28 @@ func main() {
 	flag.IntVar(&cfg.runs, "runs", 6, "runs the workers share")
 	flag.DurationVar(&cfg.checkTick, "check-interval", 3*time.Second, "invariant check period")
 	flag.StringVar(&cfg.inject, "inject", "", "inject a named fault instead of soaking (\"list\" to enumerate)")
+	flag.DurationVar(&cfg.injectAt, "inject-after", 0, "with -inject, soak instead and inject the fault this far in")
 	flag.Int64Var(&cfg.seed, "seed", 1, "PRNG seed")
 	flag.Parse()
 
-	if err := run(cfg); err != nil {
+	err := run(cfg)
+	// With -inject-after the run is a proof that a check fires, so a violation is
+	// the success condition and its absence is the failure.
+	if cfg.inject != "" && cfg.injectAt > 0 {
+		if err == nil {
+			fmt.Fprintf(os.Stderr, "\nPROOF FAILED: fault %q was injected and no check caught it\n", cfg.inject)
+			os.Exit(1)
+		}
+		want := "check " + faults[cfg.inject].catches
+		if !strings.Contains(err.Error(), want) {
+			fmt.Fprintf(os.Stderr, "\nPROOF FAILED: fault %q was caught, but by the wrong check\n  wanted %s\n  got    %v\n",
+				cfg.inject, want, err)
+			os.Exit(1)
+		}
+		fmt.Printf("\nPROOF OK: fault %q was caught by %s\n  %v\n", cfg.inject, want, err)
+		return
+	}
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "\nSOAK FAILED: %v\n", err)
 		os.Exit(1)
 	}
@@ -74,7 +94,7 @@ func run(cfg config) error {
 	}
 	defer pool.Close()
 
-	if cfg.inject != "" {
+	if cfg.inject != "" && cfg.injectAt == 0 {
 		return injectFault(ctx, pool, cfg.inject)
 	}
 
@@ -90,6 +110,17 @@ func run(cfg config) error {
 		runIDs = append(runIDs, id)
 	}
 	fmt.Printf("soak: target=%s workers=%d runs=%v duration=%s\n", cfg.target, cfg.workers, runIDs, cfg.duration)
+
+	// Injecting mid-soak rather than between runs is what makes the proof mean
+	// anything: the expected-state registry lives in this process, so a batch
+	// corrupted after another process exited is simply unknown to the checks.
+	if cfg.inject != "" {
+		time.AfterFunc(cfg.injectAt, func() {
+			if err := injectFault(ctx, pool, cfg.inject); err != nil {
+				fmt.Fprintf(os.Stderr, "inject: %v\n", err)
+			}
+		})
+	}
 
 	deadline := time.Now().Add(cfg.duration)
 	var wg sync.WaitGroup
@@ -476,13 +507,16 @@ func checkAll(ctx context.Context, pool *pgxpool.Pool, reg *registry) error {
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // read-only snapshot; the rollback result is not interesting
 
+	// Referential integrity first: a row pointing at a missing run is also
+	// unaccounted for by every later check, so reporting the accounting failure
+	// would name a symptom rather than the cause.
 	checks := []func(context.Context, pgx.Tx, *registry) error{
+		checkEveryRowsRunExists,
 		checkLedgerMatchesRecords,
 		checkNoUnclaimedRecords,
 		checkPerRunStreamTotals,
 		checkNoNonFinite,
 		checkNoControlCharsInText,
-		checkEveryRowsRunExists,
 	}
 	for _, check := range checks {
 		if err := check(ctx, tx, reg); err != nil {
@@ -514,6 +548,11 @@ func checkLedgerMatchesRecords(ctx context.Context, tx pgx.Tx, reg *registry) er
 			if err := rows.Scan(&batchID, &runID, &n); err != nil {
 				rows.Close()
 				return err
+			}
+			if n == 0 {
+				bad = append(bad, fmt.Sprintf("run %d %s batch %s: ledger claims a batch with no records at all",
+					runID, stream, batchID))
+				continue
 			}
 			exp, ok := reg.expected(batchID)
 			if !ok {
@@ -675,8 +714,7 @@ var faults = map[string]struct {
 		var id int64
 		var batchID string
 		err := p.QueryRow(ctx, `DELETE FROM poses WHERE id = (
-			SELECT max(id) FROM poses WHERE batch_id IN (
-			  SELECT batch_id FROM poses GROUP BY batch_id HAVING count(*) > 1 LIMIT 1))
+			SELECT max(id) FROM poses WHERE batch_id = (SELECT batch_id FROM poses ORDER BY id DESC LIMIT 1))
 			RETURNING id, batch_id::text`).Scan(&id, &batchID)
 		return fmt.Sprintf("deleted pose row %d from batch %s", id, batchID), err
 	}},
@@ -713,7 +751,7 @@ var faults = map[string]struct {
 	}},
 	"control-char-text": {"no_control_chars_in_text", func(ctx context.Context, p *pgxpool.Pool) (string, error) {
 		var id int64
-		err := p.QueryRow(ctx, `UPDATE ttc_estimates SET object_id = object_id || E'\\x01'
+		err := p.QueryRow(ctx, `UPDATE ttc_estimates SET object_id = object_id || chr(1)
 			WHERE id = (SELECT max(id) FROM ttc_estimates) RETURNING id`).Scan(&id)
 		return fmt.Sprintf("appended a control character to ttc_estimates.object_id on row %d", id), err
 	}},
@@ -722,9 +760,10 @@ var faults = map[string]struct {
 			return "", err
 		}
 		var id int64
-		err := p.QueryRow(ctx, `UPDATE poses SET run_id = 2147483000
-			WHERE id = (SELECT max(id) FROM poses) RETURNING id`).Scan(&id)
-		return fmt.Sprintf("dropped the FK and pointed pose row %d at a missing run "+
+		err := p.QueryRow(ctx, `INSERT INTO poses (run_id, t, batch_id, seq, x, y, z, qw, qx, qy, qz)
+			SELECT 2147483000, t, batch_id, seq, x, y, z, qw, qx, qy, qz FROM poses
+			 ORDER BY id DESC LIMIT 1 RETURNING id`).Scan(&id)
+		return fmt.Sprintf("dropped the FK and inserted pose row %d under a missing run "+
 			"(restore with: ALTER TABLE poses ADD CONSTRAINT poses_run_id_fkey "+
 			"FOREIGN KEY (run_id) REFERENCES runs(id))", id), err
 	}},
