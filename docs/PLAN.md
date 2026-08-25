@@ -123,7 +123,7 @@ One transaction per batch POST, all-or-nothing:
 
 ```
 BEGIN
-  -- 1. the run must exist (and FK-pin it for the duration)
+  -- 1. the run must exist
   SELECT 1 FROM runs WHERE id = $1
      -> no row: ROLLBACK, 404 {"detail":"run not found"}
 
@@ -146,11 +146,22 @@ Properties this buys, and which the tests must prove:
   zero rows once the winner commits — so it inserts no records. Under
   READ COMMITTED (the default, and what Phare uses) that is the documented
   behaviour, no retry loop needed.
-- **All-or-nothing.** Validation happens entirely before `BEGIN`, so the only
-  in-transaction failure is an infrastructure one, and it rolls back the ledger
-  row with the records.
+- **All-or-nothing.** Every record is fully validated before `BEGIN`, so the
+  common rejection path never opens a transaction at all. That is *not* the same
+  as "nothing inside the transaction can fail" — `CopyFrom` can still fail on a
+  foreign-key violation (the run was deleted mid-request), a type or JSON
+  encoding error, or a lost connection. Every one of those paths must
+  `ROLLBACK`, which discards the ledger claim along with the records, so the
+  same `batch_id` is still accepted on a later retry. A deferred `defer
+  tx.Rollback(ctx)` after a successful `Commit` is a no-op, which is what makes
+  that safe to write unconditionally.
 - **The ledger row is the decision.** Not a `SELECT ... THEN INSERT`, which would
   race.
+- **Step 1 is a check, not a lock.** It does not pin the run against concurrent
+  deletion — the foreign-key reference taken by the ledger `INSERT` is what
+  acquires the `KEY SHARE` lock on the run row. Step 1 exists only to turn an
+  unknown run into a clean `404` instead of an FK error, and the FK is the thing
+  that actually guarantees no orphan records.
 
 Response body is identical for both outcomes apart from the `status` string, and
 both are `202` — a duplicate is a *success*, because that is what makes blind
@@ -169,7 +180,8 @@ body `{"detail": ...}` unless stated otherwise.
 | Body is not a JSON object | all POST/PATCH | 422 |
 | Non-finite float — `NaN`, `Infinity`, `-Infinity`, and out-of-range literals like `1e999` | every float field: `t`, all measurements, `exposure_ms`, and *inside* `config_json` / `cov_json` / `bbox_json` / `ground_truth_end_pose_json` | 422 |
 | NUL character (`U+0000`) in a text value | `platform`, `git_commit`, `object_id`, `stage`, `frame_path`, and every string **key or value** nested anywhere inside a JSON object column | 422 |
-| Integer outside `int32` | `seq`, `width`, `height`, `limit` | 422 |
+| Integer outside `int32` | `seq`, `width`, `height` | 422 |
+| `limit` outside `1..50000` | read-back `GET` query param | 422 |
 | Integer outside `int32` | `run_id` **path parameter** | **404** — a wider id names no run, and that must be indistinguishable from any other absent run |
 | Non-integer `run_id` path parameter | all `/runs/{run_id}/...` | 422 |
 | `records` absent, `null`, or `[]` | all five batch endpoints | 422 |
@@ -180,6 +192,69 @@ body `{"detail": ...}` unless stated otherwise.
 | `config_json` / `cov_json` / `bbox_json` present but not a JSON object | as listed | 422 |
 | `ground_truth_end_pose_json` present, non-null, and not `{x,y,z}` finite floats | `PATCH /runs/{id}` | 422 |
 | Unknown run id | every `/runs/{id}/...` route | 404 |
+| Wrong HTTP method on a known path | all routes | 405, **before** the API-key check |
+| Unknown path | — | 404, **before** the API-key check |
+
+### Null, absent, and required
+
+Pydantic distinguishes three states that a naive Go struct collapses into one,
+and getting this wrong silently turns an invalid request into a zero-valued
+record. Stated once, here:
+
+- **Required scalars reject an explicit `null`** exactly as they reject absence
+  — `{"seq": null, ...}` is a 422, not `seq = 0`. Required: `platform`,
+  `source_type`, `batch_id`, `records`, `seq`, `t`, every pose/imu/ttc/fpga
+  measurement, and frames' `blob_ref`, `width`, `height`.
+- **Nullable optionals accept `null` and mean "not set"**: `config_json`,
+  `git_commit`, `ground_truth_end_pose_json`, `cov_json`, `bbox_json`,
+  `frame_path`, `exposure_ms`. Mirage's client *always* sends
+  `"config_json": null, "git_commit": null` on `POST /runs`
+  (`mirage/client.py`), so accepting an explicit null here is load-bearing, not
+  theoretical.
+- **Only `PATCH /runs/{id}` needs absent-vs-null to differ** (see below).
+  Everywhere else the two produce the same 422, so a `*T` pointer suffices;
+  the PATCH handler decodes into `map[string]json.RawMessage` to see presence.
+
+### PATCH /runs/{id} semantics, spelled out
+
+Balise applies `payload.model_dump(exclude_unset=True, exclude={"mark_ended"})`,
+which means:
+
+| Request | Effect |
+| --- | --- |
+| `ground_truth_end_pose_json` absent | column left **unchanged** |
+| `ground_truth_end_pose_json: null` | column **cleared** to NULL |
+| `ground_truth_end_pose_json: {x,y,z}` | column **replaced** |
+| `ground_truth_end_pose_json` present but not an object / missing a coordinate / non-finite coordinate | 422 |
+| `ground_truth_end_pose_json` with **extra keys** alongside `x,y,z` | **accepted**, extra keys dropped (Pydantic ignores unknown fields) |
+| `mark_ended` absent or `false` | `ended_at` untouched |
+| `mark_ended: true` | `ended_at = now()` **server-side**, every time (re-patching moves it) |
+| `mark_ended: null` | 422 — it is a non-nullable `bool` with a default, not an optional |
+| unknown run id, or a run id outside int32 | 404 |
+
+Success is `200` with the same full run object `POST /runs` returns.
+
+### Response shapes, pinned
+
+`POST /runs` → `201`, `PATCH /runs/{id}` → `200`, both with the full run record:
+
+```json
+{"id": 1, "started_at": "...", "ended_at": null, "platform": "...",
+ "source_type": "...", "config_json": null, "git_commit": null,
+ "ground_truth_end_pose_json": null}
+```
+
+`id` is the key Mirage's client reads (`resp.json()["id"]`, `mirage/client.py`)
+— *not* `run_id`, despite what the contract document's arrow suggests. Null
+fields are present and null, never omitted.
+
+Batch POSTs → `202 {"status": "accepted"}` or `202 {"status": "duplicate"}`.
+
+Read-back `GET /runs/{id}/{stream}` → `200`, a JSON array **ordered by ascending
+`t`**, each row carrying `id`, `run_id`, `t`, that stream's measurement fields,
+and its nullable JSON column — matching Balise's `PoseOut`/`ImuOut`/… exactly.
+`seq`, `batch_id` and `received_at` are stored but deliberately **not** exposed,
+because Balise does not expose them either.
 
 **Explicitly legal, and tested as such:**
 
@@ -197,6 +272,37 @@ no extra code. What is *not* free: NUL characters (valid JSON, valid Go string)
 and int32 bounds. Those get explicit checks. JSON object columns are decoded to
 `any` and walked once, rejecting non-finite floats and NUL in every key and
 value, before being re-marshalled for storage.
+
+## Independent review of this plan
+
+An independent Codex pass reviewed this document against Balise's actual code and
+Mirage's client before any code was written. Everything above already reflects
+what was accepted. What was **rejected, and why**, so the record is honest:
+
+1. **"Frames must claim the ledger, then 422 on missing blobs, exactly as Balise
+   does."** Rejected. Phare has no blob store, so there is no table for that
+   check to consult; implementing it faithfully would mean every frame batch
+   fails with `missing_blob_refs`, which is strictly worse than not implementing
+   it. The deviation stays, documented below and in the README, and Phare
+   validates the `blob_ref` *shape* instead. Reviewer is right that this is an
+   observable difference — it is a scope decision, not an oversight.
+2. **"Reproduce FastAPI's validation error body — `{"detail": [{type, loc, msg,
+   input}, ...]}`."** Rejected. That structure is Pydantic's internal error
+   representation leaking into the response; mimicking it in Go would be
+   cargo-culting a serialisation accident, and nothing in the contract or in
+   Mirage reads it. Phare returns `{"detail": "<message>"}` — a string — with the
+   *same status codes*. The status code is the contract; the body of a 4xx is
+   not. Recorded as a known difference in the README.
+3. **"The read-back rows should expose `seq`, `batch_id` and `received_at`."**
+   Rejected as factually wrong: Balise's `PoseOut`/`ImuOut`/… expose `id`,
+   `run_id`, `t`, the measurements and the JSON column, and nothing else
+   (`app/schemas.py`). Phare matches Balise, not the review.
+4. **"Decide whether to reproduce Pydantic's lax string→int coercion."** Partly
+   rejected. Phare accepts an integral JSON float where an integer is wanted
+   (`1.0` → `1`, `1.5` → 422), matching Pydantic, but does **not** accept a
+   numeric *string* (`"5"`) for an integer field. No caller sends one, JSON has a
+   number type for a reason, and mimicking a coercion nobody uses would be
+   copying a quirk rather than a contract.
 
 ## Deliberate deviations from the reference implementation
 
