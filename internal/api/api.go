@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/b-rine/phare/internal/store"
@@ -73,7 +74,7 @@ func (s *Server) Handler() http.Handler {
 			func(w http.ResponseWriter, r *http.Request) { s.readStream(w, r, spec) })))
 	}
 
-	return jsonErrors(mux)
+	return s.logRequests(jsonErrors(mux))
 }
 
 // jsonErrors rewrites the plain-text bodies net/http writes for an unmatched
@@ -119,6 +120,45 @@ func (w *errorBodyWriter) Write(b []byte) (int, error) {
 		return len(b), nil
 	}
 	return w.ResponseWriter.Write(b)
+}
+
+// logRequests records one line per request. It deliberately logs no headers:
+// the API key travels in one.
+func (s *Server) logRequests(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rec := &statusWriter{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		s.Log.Info("request",
+			"method", r.Method,
+			"path", r.URL.Path,
+			"status", rec.status,
+			"bytes", rec.written,
+			"duration_ms", float64(time.Since(start).Microseconds())/1000)
+	})
+}
+
+type statusWriter struct {
+	http.ResponseWriter
+	status  int
+	written int
+	wrote   bool
+}
+
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *statusWriter) WriteHeader(status int) {
+	if !w.wrote {
+		w.status, w.wrote = status, true
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *statusWriter) Write(b []byte) (int, error) {
+	w.wrote = true
+	n, err := w.ResponseWriter.Write(b)
+	w.written += n
+	return n, err
 }
 
 func (s *Server) auth(next http.Handler) http.Handler {
