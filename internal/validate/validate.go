@@ -6,6 +6,7 @@ package validate
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -81,6 +82,14 @@ func Int32(field string, n *json.Number) (int32, error) {
 	return int32(v), nil
 }
 
+// integer parses a JSON number that must denote a whole number. An integral
+// float (1.0) is accepted and a fractional one is not, matching the reference
+// implementation's Pydantic models.
+//
+// The float path is bounded strictly rather than against MaxInt64: float64
+// cannot represent 2^63-1, so `f > math.MaxInt64` is false for f == 2^63 and the
+// subsequent int64(f) conversion would be implementation-defined. Comparing
+// against 2^63 as a float is exact.
 func integer(s string) (int64, error) {
 	if v, err := strconv.ParseInt(s, 10, 64); err == nil {
 		return v, nil
@@ -89,7 +98,8 @@ func integer(s string) (int64, error) {
 	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) {
 		return 0, fmt.Errorf("not an integer")
 	}
-	if f < math.MinInt64 || f > math.MaxInt64 {
+	const twoPow63 = float64(1 << 63)
+	if f >= twoPow63 || f < -twoPow63 {
 		return 0, fmt.Errorf("out of range")
 	}
 	return int64(f), nil
@@ -102,6 +112,13 @@ func integer(s string) (int64, error) {
 func ParseInt32Path(s string) (id int32, representable bool, err error) {
 	v, perr := strconv.ParseInt(s, 10, 64)
 	if perr != nil {
+		// An integer too wide for int64 is still an integer, and still names no
+		// run: the reference implementation parses it into an unbounded Python
+		// int and answers 404. Letting Go's parser width become an observable
+		// contract edge would make 2^63 behave differently from 2^31.
+		if errors.Is(perr, strconv.ErrRange) {
+			return 0, false, nil
+		}
 		// Not an integer at all — a malformed path parameter, not an absent row.
 		return 0, true, errf("run_id must be an integer")
 	}
