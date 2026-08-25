@@ -81,25 +81,25 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, stream Stream) {
 	}
 
 	var body batchBody
-	if err := readBody(r, &body); err != nil {
-		s.fail(w, err)
+	if err := s.readBody(w, r, &body); err != nil {
+		s.fail(w, r, err)
 		return
 	}
 	if body.BatchID == nil {
-		s.fail(w, &validate.Error{Msg: "batch_id is required"})
+		s.fail(w, r, &validate.Error{Msg: "batch_id is required"})
 		return
 	}
 	batchID, err := uuid.Parse(*body.BatchID)
 	if err != nil {
-		s.fail(w, &validate.Error{Msg: "batch_id must be a UUID"})
+		s.fail(w, r, &validate.Error{Msg: "batch_id must be a UUID"})
 		return
 	}
 	if body.Records == nil {
-		s.fail(w, &validate.Error{Msg: "records is required"})
+		s.fail(w, r, &validate.Error{Msg: "records is required"})
 		return
 	}
 	if len(*body.Records) == 0 {
-		s.fail(w, &validate.Error{Msg: "records must not be empty"})
+		s.fail(w, r, &validate.Error{Msg: "records must not be empty"})
 		return
 	}
 
@@ -113,7 +113,7 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, stream Stream) {
 			if errors.As(err, &verr) {
 				verr.Msg = "records[" + strconv.Itoa(i) + "]: " + verr.Msg
 			}
-			s.fail(w, err)
+			s.fail(w, r, err)
 			return
 		}
 		rows = append(rows, append([]any{runID, t, batchID.String(), seq}, extra...))
@@ -125,7 +125,7 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, stream Stream) {
 		return
 	}
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 
@@ -145,17 +145,17 @@ func (s *Server) readStream(w http.ResponseWriter, r *http.Request, stream Strea
 	q := r.URL.Query()
 	tStart, err := floatParam(q, "t_start")
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	tEnd, err := floatParam(q, "t_end")
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	limit, err := limitParam(q)
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 
@@ -165,7 +165,7 @@ func (s *Server) readStream(w http.ResponseWriter, r *http.Request, stream Strea
 		return
 	}
 	if err != nil {
-		s.fail(w, err)
+		s.fail(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, rows)
