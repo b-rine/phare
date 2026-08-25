@@ -44,9 +44,30 @@ func (s *Store) Close() { s.Pool.Close() }
 // implementation of a schema that already has a migration history elsewhere
 // does not need one of its own.
 func (s *Store) ApplySchema(ctx context.Context) error {
-	_, err := s.Pool.Exec(ctx, schemaSQL)
+	conn, err := s.Pool.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Release()
+
+	// CREATE ... IF NOT EXISTS is not a concurrent-migration lock: two processes
+	// booting against the same fresh database can both pass the existence check
+	// and then collide in the catalogue. A session advisory lock serialises the
+	// DDL so any number of simultaneous first boots is safe.
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock($1)`, schemaLockKey); err != nil {
+		return err
+	}
+	defer func() {
+		_, _ = conn.Exec(context.WithoutCancel(ctx), `SELECT pg_advisory_unlock($1)`, schemaLockKey)
+	}()
+
+	_, err = conn.Exec(ctx, schemaSQL)
 	return err
 }
+
+// schemaLockKey is an arbitrary constant; it only has to be stable and not
+// collide with another application's advisory locks on the same database.
+const schemaLockKey int64 = 0x7048415245534348
 
 type Run struct {
 	ID                     int32      `json:"id"`
