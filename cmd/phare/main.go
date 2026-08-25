@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -31,7 +32,14 @@ func run(log *slog.Logger) error {
 	dsn := env("DATABASE_URL", "postgres://phare:phare@localhost:5438/phare")
 	apiKey := env("API_KEY", "phare-dev-key")
 	addr := env("ADDR", ":8090")
-	maxConns, _ := strconv.Atoi(env("DB_MAX_CONNS", "16"))
+	maxConns, err := intEnv("DB_MAX_CONNS", 16)
+	if err != nil {
+		return err
+	}
+	maxBody, err := intEnv("MAX_BODY_BYTES", api.DefaultMaxBodyBytes)
+	if err != nil {
+		return err
+	}
 
 	st, err := store.Open(ctx, dsn, int32(maxConns))
 	if err != nil {
@@ -44,8 +52,10 @@ func run(log *slog.Logger) error {
 	}
 
 	srv := &http.Server{
-		Addr:              addr,
-		Handler:           (&api.Server{Store: st, APIKey: apiKey, Log: log}).Handler(),
+		Addr: addr,
+		Handler: (&api.Server{
+			Store: st, APIKey: apiKey, Log: log, MaxBodyBytes: maxBody,
+		}).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -73,4 +83,18 @@ func env(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// intEnv reads a numeric setting, refusing a malformed one at boot rather than
+// silently falling back to a value the operator did not choose.
+func intEnv(name string, def int64) (int64, error) {
+	raw, ok := os.LookupEnv(name)
+	if !ok || raw == "" {
+		return def, nil
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v <= 0 {
+		return 0, fmt.Errorf("%s must be a positive integer, got %q", name, raw)
+	}
+	return v, nil
 }

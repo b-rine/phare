@@ -9,19 +9,47 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"mime"
 	"net/http"
 	"strconv"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/b-rine/phare/internal/store"
 	"github.com/b-rine/phare/internal/validate"
 )
 
-const maxBodyBytes = 64 << 20
+const (
+	// DefaultMaxBodyBytes bounds a single request body. The reference
+	// implementation has no JSON body limit at all, so this is a Phare hardening
+	// choice rather than contract: an unbounded read is a denial-of-service
+	// surface, and 64 MiB is far above anything the contract's clients send.
+	// Configurable through MAX_BODY_BYTES.
+	DefaultMaxBodyBytes = 64 << 20
+
+	// DefaultReadLimit caps a read-back that names no `limit`. Without it a
+	// single authenticated GET materialises an entire run twice — once as row
+	// maps, once as the marshalled response.
+	DefaultReadLimit = 10000
+)
+
+// errBodyTooLarge is the one error the API answers with 413 rather than 422.
+var errBodyTooLarge = errors.New("request body too large")
 
 type Server struct {
 	Store  *store.Store
 	APIKey string
 	Log    *slog.Logger
+
+	// MaxBodyBytes overrides DefaultMaxBodyBytes when non-zero.
+	MaxBodyBytes int64
+}
+
+func (s *Server) maxBody() int64 {
+	if s.MaxBodyBytes > 0 {
+		return s.MaxBodyBytes
+	}
+	return DefaultMaxBodyBytes
 }
 
 // Handler wires every route. Auth is applied per-route rather than as a
@@ -128,6 +156,10 @@ func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
 		writeDetail(w, http.StatusUnprocessableEntity, verr.Msg)
 		return
 	}
+	if errors.Is(err, errBodyTooLarge) {
+		writeDetail(w, http.StatusRequestEntityTooLarge, err.Error())
+		return
+	}
 	if errors.Is(err, store.ErrRunNotFound) {
 		writeDetail(w, http.StatusNotFound, "run not found")
 		return
@@ -143,15 +175,49 @@ func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
 	writeDetail(w, http.StatusInternalServerError, "internal error")
 }
 
-// readBody decodes a request body that must be a JSON object. Every decode
-// failure is a 422: encoding/json already refuses the bare NaN/Infinity tokens
-// and rejects out-of-range literals like 1e999, so this one branch covers the
-// whole non-finite rule at the wire boundary.
-func (s *Server) readBody(_ http.ResponseWriter, r *http.Request, dst any) error {
-	raw, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes))
+// readBody decodes a request body that must be a JSON object.
+//
+// Four things are checked before the decode, each closing a hole the decode
+// itself does not:
+//
+//   - the body is bounded, and exceeding the bound is a 413 rather than a
+//     silently truncated body reported as malformed JSON;
+//   - a declared media type must be JSON, because the reference implementation
+//     hands a body with any other type to its validator as raw bytes and 422s;
+//   - the body is valid UTF-8 and carries no unpaired surrogate escape, because
+//     encoding/json substitutes U+FFFD for either rather than failing, which
+//     stores a value the caller never sent and makes a jsonb column a 500;
+//   - the top-level value is an object, since `null` decodes into a map without
+//     error and would otherwise be an empty, successful PATCH.
+//
+// Every remaining decode failure is a 422: encoding/json already refuses the
+// bare NaN/Infinity tokens and rejects out-of-range literals like 1e999, so that
+// one branch covers the whole non-finite rule at the wire boundary.
+func (s *Server) readBody(w http.ResponseWriter, r *http.Request, dst any) error {
+	if err := checkContentType(r.Header.Get("Content-Type")); err != nil {
+		return err
+	}
+
+	limited := http.MaxBytesReader(w, r.Body, s.maxBody())
+	raw, err := io.ReadAll(limited)
 	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			return errBodyTooLarge
+		}
 		return &validate.Error{Msg: "request body could not be read"}
 	}
+
+	if !utf8.Valid(raw) {
+		return &validate.Error{Msg: "request body is not valid UTF-8"}
+	}
+	if err := validate.NoLoneSurrogates(raw); err != nil {
+		return err
+	}
+	if bytes.IndexByte(bytes.TrimLeft(raw, " \t\r\n"), '{') != 0 {
+		return &validate.Error{Msg: "request body must be a JSON object"}
+	}
+
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	if err := dec.Decode(dst); err != nil {
@@ -161,6 +227,24 @@ func (s *Server) readBody(_ http.ResponseWriter, r *http.Request, dst any) error
 		return &validate.Error{Msg: "request body has trailing content after the JSON value"}
 	}
 	return nil
+}
+
+// checkContentType mirrors what the reference implementation does: an absent
+// Content-Type is parsed as JSON, and any declared type that is not
+// application/json (or a +json suffix) never reaches the JSON parser at all,
+// which its validator reports as a 422.
+func checkContentType(value string) error {
+	if value == "" {
+		return nil
+	}
+	mediaType, _, err := mime.ParseMediaType(value)
+	if err != nil {
+		return &validate.Error{Msg: "Content-Type is malformed"}
+	}
+	if mediaType == "application/json" || strings.HasSuffix(mediaType, "+json") {
+		return nil
+	}
+	return &validate.Error{Msg: `Content-Type must be application/json`}
 }
 
 // runIDFromPath applies the reference implementation's rule: a run id too wide

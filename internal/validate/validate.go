@@ -209,3 +209,67 @@ func BlobRef(s string) error {
 	}
 	return nil
 }
+
+// NoLoneSurrogates rejects a \uD800-\uDFFF escape that is not part of a valid
+// surrogate pair. encoding/json silently substitutes U+FFFD for one, so without
+// this check a text column stores a value the caller never sent and a jsonb
+// column disagrees with the bytes that were validated. It is the escaped
+// counterpart of the raw invalid-UTF-8 check, which cannot see it: the escape
+// itself is perfectly valid UTF-8.
+func NoLoneSurrogates(raw []byte) error {
+	for i := 0; i+5 < len(raw); i++ {
+		if raw[i] != '\\' || raw[i+1] != 'u' {
+			continue
+		}
+		if backslashesBefore(raw, i)%2 == 1 {
+			continue // the backslash is itself escaped
+		}
+		cp, ok := hex4(raw[i+2 : i+6])
+		if !ok {
+			continue
+		}
+		switch {
+		case cp >= 0xD800 && cp <= 0xDBFF:
+			low, ok := hex4At(raw, i+6)
+			if !ok || low < 0xDC00 || low > 0xDFFF {
+				return errf("request body contains an unpaired UTF-16 surrogate escape")
+			}
+			i += 11
+		case cp >= 0xDC00 && cp <= 0xDFFF:
+			return errf("request body contains an unpaired UTF-16 surrogate escape")
+		}
+	}
+	return nil
+}
+
+func backslashesBefore(raw []byte, i int) int {
+	n := 0
+	for j := i - 1; j >= 0 && raw[j] == '\\'; j-- {
+		n++
+	}
+	return n
+}
+
+func hex4At(raw []byte, i int) (int, bool) {
+	if i+5 >= len(raw) || raw[i] != '\\' || raw[i+1] != 'u' {
+		return 0, false
+	}
+	return hex4(raw[i+2 : i+6])
+}
+
+func hex4(b []byte) (int, bool) {
+	v := 0
+	for _, c := range b {
+		switch {
+		case c >= '0' && c <= '9':
+			v = v*16 + int(c-'0')
+		case c >= 'a' && c <= 'f':
+			v = v*16 + int(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			v = v*16 + int(c-'A') + 10
+		default:
+			return 0, false
+		}
+	}
+	return v, true
+}
