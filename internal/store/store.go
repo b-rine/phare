@@ -178,7 +178,7 @@ func (s *Store) IngestBatch(ctx context.Context, spec StreamSpec, runID int32, b
 // ReadStream is the conformance read-back: Mirage's live tests prove a
 // duplicate batch inserted nothing by counting rows through this. Ordered by
 // ascending t, matching the reference implementation.
-func (s *Store) ReadStream(ctx context.Context, spec StreamSpec, runID int32, tStart, tEnd *float64, limit *int32) ([]map[string]any, error) {
+func (s *Store) ReadStream(ctx context.Context, spec StreamSpec, runID int32, tStart, tEnd *float64, limit int32) ([]map[string]any, error) {
 	var exists int
 	err := s.Pool.QueryRow(ctx, `SELECT 1 FROM runs WHERE id = $1`, runID).Scan(&exists)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -193,13 +193,14 @@ func (s *Store) ReadStream(ctx context.Context, spec StreamSpec, runID int32, tS
 	// the driver decode it to a map would reorder keys and renormalise numbers.
 	selected := make([]string, len(cols))
 	for i, c := range cols {
+		quoted := pgx.Identifier{c}.Sanitize()
 		if spec.JSONColumns[c] {
-			selected[i] = c + "::text"
+			selected[i] = quoted + "::text"
 			continue
 		}
-		selected[i] = c
+		selected[i] = quoted
 	}
-	sql := fmt.Sprintf(`SELECT %s FROM %s WHERE run_id = $1`, join(selected), spec.Table)
+	sql := fmt.Sprintf(`SELECT %s FROM %s WHERE run_id = $1`, join(selected), pgx.Identifier{spec.Table}.Sanitize())
 	args := []any{runID}
 	if tStart != nil {
 		args = append(args, *tStart)
@@ -209,11 +210,12 @@ func (s *Store) ReadStream(ctx context.Context, spec StreamSpec, runID int32, tS
 		args = append(args, *tEnd)
 		sql += fmt.Sprintf(" AND t <= $%d", len(args))
 	}
-	sql += " ORDER BY t"
-	if limit != nil {
-		args = append(args, *limit)
-		sql += fmt.Sprintf(" LIMIT $%d", len(args))
-	}
+	// `t` alone is not a total order — ties are common, since t is a client
+	// clock — so ORDER BY t with a LIMIT would return an arbitrary subset and two
+	// identical requests could disagree. `id` breaks every tie.
+	sql += " ORDER BY t, id"
+	args = append(args, limit)
+	sql += fmt.Sprintf(" LIMIT $%d", len(args))
 
 	rows, err := s.Pool.Query(ctx, sql, args...)
 	if err != nil {

@@ -183,17 +183,21 @@ func floatParam(q map[string][]string, name string) (*float64, error) {
 	return &v, nil
 }
 
-func limitParam(q map[string][]string) (*int32, error) {
+// limitParam applies DefaultReadLimit when the caller names no limit. An
+// unbounded read-back materialises the whole run twice — as row maps and again
+// as the marshalled response — so one authenticated GET could exhaust the
+// server. The reference implementation has no such cap; this is a Phare
+// hardening choice, recorded in the README.
+func limitParam(q map[string][]string) (int32, error) {
 	vals, ok := q["limit"]
 	if !ok || len(vals) == 0 || vals[0] == "" {
-		return nil, nil
+		return DefaultReadLimit, nil
 	}
 	v, err := strconv.ParseInt(vals[0], 10, 64)
 	if err != nil || v < 1 || v > maxReadLimit {
-		return nil, &validate.Error{Msg: "limit must be between 1 and " + strconv.Itoa(maxReadLimit)}
+		return 0, &validate.Error{Msg: "limit must be between 1 and " + strconv.Itoa(maxReadLimit)}
 	}
-	n := int32(v)
-	return &n, nil
+	return int32(v), nil
 }
 
 // --- per-stream record decoders ---
