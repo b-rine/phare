@@ -1,0 +1,184 @@
+// Package validate holds the ingest contract's field-level rules. They exist as
+// standalone primitives rather than struct tags because the same rule (no NUL,
+// no non-finite float) has to be applied both to typed fields and to arbitrary
+// caller-supplied JSON objects.
+package validate
+
+import (
+	"encoding/json"
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+)
+
+const (
+	Int32Min = -(1 << 31)
+	Int32Max = (1 << 31) - 1
+)
+
+// Error is a validation failure. Every one of these becomes a 422 (except a run
+// id too wide for its column, which the API layer turns into a 404).
+type Error struct{ Msg string }
+
+func (e *Error) Error() string { return e.Msg }
+
+func errf(format string, args ...any) error {
+	return &Error{Msg: fmt.Sprintf(format, args...)}
+}
+
+// Text rejects the NUL character. Postgres text and jsonb strings cannot hold
+// one, but JSON can encode it as a backslash-u escape, so it arrives here as a
+// perfectly valid Go string and would otherwise fail at the insert as a 500.
+func Text(field, s string) error {
+	if strings.ContainsRune(s, 0) {
+		return errf("%s must not contain NUL characters", field)
+	}
+	return nil
+}
+
+// Float requires a present, finite value. Absence and an explicit null are the
+// same rejection, matching Pydantic's treatment of a required field.
+//
+// Non-finite values are mostly caught earlier: encoding/json rejects the bare
+// NaN/Infinity tokens as invalid JSON and returns a range error for literals
+// like 1e999. This is the backstop for the paths that decode into any.
+func Float(field string, v *float64) (float64, error) {
+	if v == nil {
+		return 0, errf("%s is required", field)
+	}
+	if math.IsNaN(*v) || math.IsInf(*v, 0) {
+		return 0, errf("%s must be a finite number", field)
+	}
+	return *v, nil
+}
+
+// OptionalFloat allows absence and null but not a non-finite value.
+func OptionalFloat(field string, v *float64) (*float64, error) {
+	if v == nil {
+		return nil, nil
+	}
+	if math.IsNaN(*v) || math.IsInf(*v, 0) {
+		return nil, errf("%s must be a finite number", field)
+	}
+	return v, nil
+}
+
+// Int32 requires a present integer inside the range of a Postgres `integer`.
+// An integral JSON float (1.0) is accepted and a fractional one is not, which
+// is what the reference implementation's Pydantic models do.
+func Int32(field string, n *json.Number) (int32, error) {
+	if n == nil {
+		return 0, errf("%s is required", field)
+	}
+	v, err := integer(n.String())
+	if err != nil {
+		return 0, errf("%s must be an integer", field)
+	}
+	if v < Int32Min || v > Int32Max {
+		return 0, errf("%s must be between %d and %d", field, Int32Min, Int32Max)
+	}
+	return int32(v), nil
+}
+
+func integer(s string) (int64, error) {
+	if v, err := strconv.ParseInt(s, 10, 64); err == nil {
+		return v, nil
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) {
+		return 0, fmt.Errorf("not an integer")
+	}
+	if f < math.MinInt64 || f > math.MaxInt64 {
+		return 0, fmt.Errorf("out of range")
+	}
+	return int64(f), nil
+}
+
+// ParseInt32Path parses a path parameter that fills an `integer` column.
+// The bool reports whether the value is representable: a wider id names no row,
+// which the caller renders as 404 rather than an error, so that an unnameable
+// run is indistinguishable from any other absent one.
+func ParseInt32Path(s string) (id int32, representable bool, err error) {
+	v, perr := strconv.ParseInt(s, 10, 64)
+	if perr != nil {
+		// Not an integer at all — a malformed path parameter, not an absent row.
+		return 0, true, errf("run_id must be an integer")
+	}
+	if v < Int32Min || v > Int32Max {
+		return 0, false, nil
+	}
+	return int32(v), true, nil
+}
+
+// JSONObject validates a caller-supplied JSON object destined for a jsonb
+// column: every nested string (key or value) must be NUL-free and every nested
+// number must be finite. jsonb can store neither, so an unvalidated write is a
+// 500 rather than a stored value.
+//
+// Returns the canonical bytes to store; nil means SQL NULL.
+func JSONObject(field string, raw json.RawMessage) ([]byte, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, nil
+	}
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return nil, errf("%s is not valid JSON", field)
+	}
+	obj, ok := v.(map[string]any)
+	if !ok {
+		return nil, errf("%s must be a JSON object", field)
+	}
+	if err := walk(field, obj); err != nil {
+		return nil, err
+	}
+	return raw, nil
+}
+
+func walk(field string, node any) error {
+	switch n := node.(type) {
+	case map[string]any:
+		for k, v := range n {
+			if strings.ContainsRune(k, 0) {
+				return errf("%s must not contain NUL characters", field)
+			}
+			if err := walk(field, v); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for _, v := range n {
+			if err := walk(field, v); err != nil {
+				return err
+			}
+		}
+	case string:
+		if strings.ContainsRune(n, 0) {
+			return errf("%s must not contain NUL characters", field)
+		}
+	case json.Number:
+		f, err := n.Float64()
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return errf("%s must not contain NaN or Infinity", field)
+		}
+	}
+	return nil
+}
+
+// BlobRef enforces the content-addressed shape the frame stream requires. Phare
+// stores no blobs, so this checks the shape only — see the README's
+// "Deviations" section.
+func BlobRef(s string) error {
+	const prefix = "sha256:"
+	if len(s) != len(prefix)+64 || !strings.HasPrefix(s, prefix) {
+		return errf("blob_ref must match ^sha256:[0-9a-f]{64}$")
+	}
+	for _, c := range s[len(prefix):] {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return errf("blob_ref must match ^sha256:[0-9a-f]{64}$")
+		}
+	}
+	return nil
+}
