@@ -182,7 +182,7 @@ Verified in the database afterwards: 5401 pose rows, 36001 IMU rows, 830 ledger 
 ```bash
 docker compose up -d --wait db
 go test -race ./...
-golangci-lint run ./...
+golangci-lint run ./...   # v2.15.0, as pinned in CI; older versions can't read go1.27 export data
 ```
 
 ```
