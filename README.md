@@ -57,14 +57,14 @@ A rejected batch leaves no ledger row either. Every record is validated before t
 
 - **Query and downsampling API.** No `bucket_seconds`/`agg`, no cross-run `GET /ttc` filter, no `GET /runs` listing, no `GET /runs/{id}/summary`. None of it is part of the ingest contract, and Balise already has it.
 - **Blob storage.** No `PUT/GET/HEAD /blobs/{ref}`. Consequently `POST /runs/{id}/frames` validates that `blob_ref` matches `^sha256:[0-9a-f]{64}$` but **does not check that the blob exists**, where Balise returns `422 {"detail":{"missing_blob_refs":[...]}}`. This is the one real behavioural difference on the ingest path. Implementing the check faithfully without a blob store would mean every frame batch fails, which is strictly worse than not implementing it. Mirage generates no frames, so nothing in the conformance suite touches this.
-- **TimescaleDB.** Balise's stream tables are hypertables partitioned on `received_at`. That is a _storage_ policy for chunking and retention, not part of the contract — nothing observable through the API depends on it — so Phare uses plain `postgres:16` tables. It is also a benchmark confound, disclosed below.
+- **TimescaleDB.** Balise's stream tables are hypertables partitioned on `received_at`. That is a _storage_ policy for chunking and retention, not part of the contract — nothing observable through the API depends on it — so Phare uses plain `postgres:19` tables. It is also a benchmark confound, disclosed below.
 - **Web UI, Grafana, ingest client library.**
 
 One more known difference: a `422` body here is `{"detail": "<message>"}`, a string. Balise's is `{"detail": [{type, loc, msg, input}, ...]}` — Pydantic's internal error representation. The status codes are identical, and the status code is the contract; the body of a 4xx is not. Mirage reads neither.
 
 ## Tech stack
 
-Phare uses Go and its standard-library `net/http` server, PostgreSQL 16, and pgx v5 for connection pooling and bulk inserts. Docker Compose runs the local database.
+Phare uses Go and its standard-library `net/http` server, PostgreSQL 19, and pgx v5 for connection pooling and bulk inserts. Docker Compose runs the local database.
 
 ## Getting started
 
