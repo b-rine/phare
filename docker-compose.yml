@@ -1,6 +1,6 @@
 services:
   db:
-    image: postgres:16
+    image: postgres:19
     environment:
       POSTGRES_USER: phare
       POSTGRES_PASSWORD: phare
@@ -8,7 +8,7 @@ services:
     ports:
       - "5438:5432"
     volumes:
-      - phare_pg_data:/var/lib/postgresql/data
+      - phare_pg19_data:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U phare"]
       interval: 5s
@@ -16,4 +16,4 @@ services:
       retries: 5
 
 volumes:
-  phare_pg_data:
+  phare_pg19_data:
