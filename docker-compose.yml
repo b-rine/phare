@@ -6,7 +6,7 @@ services:
       POSTGRES_PASSWORD: phare
       POSTGRES_DB: phare
     ports:
-      - "5438:5432"
+      - "127.0.0.1:5438:5432"
     volumes:
       - phare_pg19_data:/var/lib/postgresql
     healthcheck:
