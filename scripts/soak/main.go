@@ -7,7 +7,7 @@
 // a batch that is mid-commit is either wholly visible or wholly invisible, and
 // "half a batch" is a real defect rather than a torn read.
 //
-//	go run ./scripts/soak -duration 3m
+// See docs/SOAK.md for setup and recovery on a disposable database.
 //
 // -inject runs a named SQL corruption against the live data instead of a soak,
 // which is how the checks are proven capable of failing. See -inject list.
@@ -484,11 +484,8 @@ var floatColumns = map[string][]string{
 	"fpga_metrics":  {"t", "latency_us", "throughput_mbps"},
 }
 
-// textColumns is every caller-supplied text column. Postgres cannot store U+0000
-// in `text` or `jsonb` at all — the write errors instead — so a scan for one
-// would be unfalsifiable. What a scan can catch is the class the NUL rule exists
-// to prevent: an unprintable C0 control character surviving validation into
-// storage.
+// PostgreSQL rejects NUL on write. The soak checks other control characters
+// in these text columns so an injected character can exercise the check.
 var textColumns = map[string][]string{
 	"runs":          {"platform", "source_type", "git_commit"},
 	"frame_meta":    {"frame_path", "blob_ref"},
@@ -663,10 +660,7 @@ func checkNoNonFinite(ctx context.Context, tx pgx.Tx, _ *registry) error {
 	return nil
 }
 
-// no_control_chars_in_text: the ingest contract rejects NUL in every text field.
-// Postgres refuses to store U+0000 outright, so the storage-side evidence of
-// that rule holding is the absence of the neighbouring C0 controls it also
-// implies. NULL columns are excluded by the regex operator itself.
+// The regex skips NULL columns and allows tab, newline and carriage return.
 func checkNoControlCharsInText(ctx context.Context, tx pgx.Tx, _ *registry) error {
 	for table, cols := range textColumns {
 		for _, col := range cols {
