@@ -195,8 +195,7 @@ func walk(field string, node any) error {
 }
 
 // BlobRef enforces the content-addressed shape the frame stream requires. Phare
-// stores no blobs, so this checks the shape only — see the README's
-// "Deviations" section.
+// stores no blobs, so this checks the shape only. See docs/DESIGN.md.
 func BlobRef(s string) error {
 	const prefix = "sha256:"
 	if len(s) != len(prefix)+64 || !strings.HasPrefix(s, prefix) {

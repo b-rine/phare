@@ -13,10 +13,7 @@ import (
 	"github.com/google/uuid"
 )
 
-// These cover the defects the gap audit found (docs/GAP_AUDIT.md). Each one
-// failed before its fix and passes after.
-
-// F1. validate.JSONObject validated a decoded copy but stored the caller's raw
+// validate.JSONObject validated a decoded copy but stored the caller's raw
 // bytes. Anywhere the two disagree, Postgres rejects the write mid-transaction
 // and the request is a 500 rather than a 422 or a clean insert.
 func TestJSONObjectColumnsAreNormalisedNotEchoed(t *testing.T) {
@@ -126,7 +123,7 @@ func TestInvalidUTF8BodyIsRejected(t *testing.T) {
 	}
 }
 
-// F2. `runs.id` is an `integer`, so any id outside int32 names no run. The
+// `runs.id` is an `integer`, so any id outside int32 names no run. The
 // reference implementation answers 404 for every one of these, whatever the
 // width, because a Python int has no width. Phare's int64 parse boundary must
 // not become an observable contract edge.
@@ -164,7 +161,7 @@ func TestRunIDOutsideInt32IsAlways404(t *testing.T) {
 	}
 }
 
-// F3. The middleware that turns net/http's text/plain 404 and 405 bodies into
+// The middleware that turns net/http's text/plain 404 and 405 bodies into
 // JSON was intercepting every 404 and 405, including the ones handlers write
 // themselves — so the documented "run not found" body was unreachable.
 func TestHandlerWritten404KeepsItsOwnBody(t *testing.T) {
@@ -197,7 +194,7 @@ func TestHandlerWritten404KeepsItsOwnBody(t *testing.T) {
 	}
 }
 
-// F5. "Body is not a JSON object" is a 422 everywhere, and PATCH is the one
+// "Body is not a JSON object" is a 422 everywhere, and PATCH is the one
 // route where a JSON null used to slip through as an empty, successful patch.
 func TestNonObjectBodyIsAlways422(t *testing.T) {
 	h := newHarness(t)
@@ -241,7 +238,7 @@ func TestNonJSONContentTypeIsRejected(t *testing.T) {
 	}
 }
 
-// F6. An oversized body used to be truncated silently by io.LimitReader and
+// An oversized body used to be truncated silently by io.LimitReader and
 // then reported as malformed JSON. It is a 413 now, and the limit is stated.
 func TestOversizedBodyIs413(t *testing.T) {
 	h := newHarness(t)
@@ -266,7 +263,7 @@ func TestOversizedBodyIs413(t *testing.T) {
 	}
 }
 
-// P1. Read-back ordered by `t` alone returns an arbitrary subset when `t` ties
+// Read-back ordered by `t` alone returns an arbitrary subset when `t` ties
 // and a limit is applied, so two identical requests can disagree. The order has
 // to be total.
 func TestReadBackOrderIsDeterministicUnderTiedT(t *testing.T) {
@@ -312,7 +309,7 @@ func TestReadBackOrderIsDeterministicUnderTiedT(t *testing.T) {
 	}
 }
 
-// P1. A read-back with no `limit` used to materialise every row of the run in
+// A read-back with no `limit` used to materialise every row of the run in
 // memory twice — once as maps, once as the marshalled response.
 func TestReadBackAppliesADefaultLimit(t *testing.T) {
 	h := newHarness(t)
@@ -337,7 +334,7 @@ func TestReadBackAppliesADefaultLimit(t *testing.T) {
 	}
 }
 
-// P2. The post-claim half of the transaction has to roll the claim back too, or
+// The post-claim half of the transaction has to roll the claim back too, or
 // a client that retries after a server-side failure is told "duplicate" and
 // silently loses the batch. A trigger that raises makes the failure happen
 // exactly where the tests cannot otherwise reach: after the ledger INSERT.
@@ -393,7 +390,7 @@ func TestFailureAfterTheClaimRollsTheClaimBack(t *testing.T) {
 	}
 }
 
-// P1. ApplySchema runs on every boot. Several processes starting against one
+// ApplySchema runs on every boot. Several processes starting against one
 // fresh database must not deadlock or race each other's DDL.
 func TestConcurrentSchemaBootstrapIsSafe(t *testing.T) {
 	h := newHarness(t)
