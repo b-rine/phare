@@ -31,7 +31,7 @@ func run(log *slog.Logger) error {
 
 	dsn := env("DATABASE_URL", "postgres://phare:phare@localhost:5438/phare")
 	apiKey := env("API_KEY", "phare-dev-key")
-	addr := env("ADDR", ":8090")
+	addr := env("ADDR", "127.0.0.1:8090")
 	// Parsed at the width of the field it fills, so the value can never need a
 	// narrowing conversion the compiler cannot see is safe.
 	maxConns, err := intEnv("DB_MAX_CONNS", 16, 32)
