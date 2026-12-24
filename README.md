@@ -58,7 +58,7 @@ Install Go 1.27, Docker Compose, curl 7.82 or later, and jq. From the repo root,
 
 ```bash
 docker compose up -d --wait db
-ADDR=127.0.0.1:8090 API_KEY=phare-dev-key go run ./cmd/phare
+go run ./cmd/phare
 ```
 
 In another terminal, replay one pose. Expect `accepted`, then `duplicate`, and one stored row.
@@ -103,9 +103,11 @@ The ratios also depend heavily on how fast the disk commits.
 | `DATABASE_URL` | `postgres://phare:phare@localhost:5438/phare` | Server database |
 | `PHARE_TEST_DATABASE_URL` | `postgres://phare:phare@localhost:5438/phare` | Test database |
 | `API_KEY` | `phare-dev-key` | `X-API-Key` except on `/health` |
-| `ADDR` | `:8090` | HTTP listen address |
+| `ADDR` | `127.0.0.1:8090` | HTTP listen address |
 | `DB_MAX_CONNS` | `16` | Pool size limit |
 | `MAX_BODY_BYTES` | `67108864` | Body size limit in bytes |
+
+The default API key is public. Set your own before you listen on another address.
 
 ## Testing
 
