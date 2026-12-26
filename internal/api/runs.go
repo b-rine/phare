@@ -112,7 +112,7 @@ func groundTruthPose(raw json.RawMessage) ([]byte, error) {
 		Y *float64 `json:"y"`
 		Z *float64 `json:"z"`
 	}
-	if err := json.Unmarshal(raw, &pose); err != nil {
+	if err := decodeObject(raw, &pose); err != nil {
 		return nil, &validate.Error{Msg: "ground_truth_end_pose_json must be an object with finite x, y and z"}
 	}
 	x, err := validate.Float("ground_truth_end_pose_json.x", pose.X)

@@ -223,7 +223,7 @@ func (c commonFields) values() (float64, int32, error) {
 }
 
 func decodeRecord(rec json.RawMessage, dst any) error {
-	if err := json.Unmarshal(rec, dst); err != nil {
+	if err := decodeObject(rec, dst); err != nil {
 		return &validate.Error{Msg: err.Error()}
 	}
 	return nil

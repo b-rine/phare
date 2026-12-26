@@ -36,6 +36,10 @@ must be `application/json` or end in `+json`. Phare rejects invalid UTF-8
 and unpaired surrogate escapes to avoid storing replacement characters.
 Bodies over `MAX_BODY_BYTES` return 413.
 
+Field names are case-sensitive. Phare ignores unknown fields and uses the
+last value of each repeated key. Metadata objects keep arbitrary keys,
+so `A` and `a` can coexist.
+
 Validation errors return 422 with a string in `detail`. A missing run or
 an integer run ID outside the signed 32-bit range returns 404.
 A non-integer path such as `/runs/abc/poses` returns 422.

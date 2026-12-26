@@ -11,8 +11,10 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
+	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -264,12 +266,63 @@ func (s *Server) readBody(w http.ResponseWriter, r *http.Request, dst any) error
 	}
 
 	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	if err := dec.Decode(dst); err != nil {
+	var fields map[string]json.RawMessage
+	if err := dec.Decode(&fields); err != nil {
 		return &validate.Error{Msg: "request body is not valid JSON: " + err.Error()}
 	}
-	if dec.More() {
+	if err := dec.Decode(new(json.RawMessage)); err != io.EOF {
 		return &validate.Error{Msg: "request body has trailing content after the JSON value"}
+	}
+	if patch, ok := dst.(*map[string]json.RawMessage); ok {
+		*patch = fields
+		return nil
+	}
+	if err := decodeFields(fields, dst); err != nil {
+		return &validate.Error{Msg: "request body is not valid JSON: " + err.Error()}
+	}
+	return nil
+}
+
+func decodeObject(raw json.RawMessage, dst any) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return err
+	}
+	return decodeFields(fields, dst)
+}
+
+type jsonField struct {
+	name  string
+	index []int
+}
+
+// Walking a struct type for every record dominates decoding a large batch.
+var jsonFieldCache sync.Map // reflect.Type -> []jsonField
+
+func jsonFields(t reflect.Type) []jsonField {
+	if cached, ok := jsonFieldCache.Load(t); ok {
+		return cached.([]jsonField)
+	}
+	var fields []jsonField
+	for _, field := range reflect.VisibleFields(t) {
+		if !field.Anonymous {
+			fields = append(fields, jsonField{field.Tag.Get("json"), field.Index})
+		}
+	}
+	jsonFieldCache.Store(t, fields)
+	return fields
+}
+
+// Resolve duplicates before type checking. Direct struct decoding also
+// accepts case variants, so look up each JSON tag in the raw map instead.
+func decodeFields(fields map[string]json.RawMessage, dst any) error {
+	v := reflect.ValueOf(dst).Elem()
+	for _, field := range jsonFields(v.Type()) {
+		if raw, ok := fields[field.name]; ok {
+			if err := json.Unmarshal(raw, v.FieldByIndex(field.index).Addr().Interface()); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
