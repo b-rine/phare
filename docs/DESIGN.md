@@ -36,6 +36,10 @@ must be `application/json` or end in `+json`. Phare rejects invalid UTF-8
 and unpaired surrogate escapes to avoid storing replacement characters.
 Bodies over `MAX_BODY_BYTES` return 413.
 
+Field names are case-sensitive. Phare ignores unknown fields and uses the
+last value of each repeated key. Metadata objects keep arbitrary keys,
+so `A` and `a` can coexist.
+
 Validation errors return 422 with a string in `detail`. A missing run or
 an integer run ID outside the signed 32-bit range returns 404.
 A non-integer path such as `/runs/abc/poses` returns 422.
@@ -60,7 +64,8 @@ A non-integer path such as `/runs/abc/poses` returns 422.
 - Required fields reject both omission and `null`. On creation, either
   leaves optional fields unset.
 - `seq`, `width` and `height` must fit a signed 32-bit integer.
-  Integral values such as `1.0` pass.
+  Phare checks the exact decimal value. `1.0` and `10e-1` pass, while
+  `1.0000000000000001` and `1e-400` fail.
 - `t` counts seconds from run start. Negative, tied and out-of-order times
   are valid. Times and measurements must be finite.
 - `object_id`, `stage`, `frame_path` and `git_commit` are text.

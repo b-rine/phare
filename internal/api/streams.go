@@ -91,8 +91,8 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, stream Stream) {
 		s.fail(w, r, &validate.Error{Msg: "batch_id is required"})
 		return
 	}
-	batchID, err := uuid.Parse(*body.BatchID)
-	if err != nil {
+	id, err := uuid.Parse(*body.BatchID)
+	if err != nil || uuid.Validate(*body.BatchID) != nil {
 		s.fail(w, r, &validate.Error{Msg: "batch_id must be a UUID"})
 		return
 	}
@@ -107,6 +107,7 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, stream Stream) {
 
 	// Every record is validated before the transaction opens, so a rejected
 	// batch never claims a ledger row and the same batch_id stays usable.
+	batchID := id.String()
 	rows := make([][]any, 0, len(*body.Records))
 	for i, rec := range *body.Records {
 		t, seq, extra, err := stream.decode(rec)
@@ -118,10 +119,10 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, stream Stream) {
 			s.fail(w, r, err)
 			return
 		}
-		rows = append(rows, append([]any{runID, t, batchID.String(), seq}, extra...))
+		rows = append(rows, append([]any{runID, t, batchID, seq}, extra...))
 	}
 
-	accepted, err := s.Store.IngestBatch(r.Context(), stream.StreamSpec, runID, batchID.String(), rows)
+	accepted, err := s.Store.IngestBatch(r.Context(), stream.StreamSpec, runID, batchID, rows)
 	if errors.Is(err, store.ErrRunNotFound) {
 		writeDetail(w, http.StatusNotFound, "run not found")
 		return
@@ -222,8 +223,28 @@ func (c commonFields) values() (float64, int32, error) {
 	return t, seq, nil
 }
 
-func decodeRecord(rec json.RawMessage, dst any) error {
-	if err := json.Unmarshal(rec, dst); err != nil {
+// Record tags are lowercase ASCII, so only these bytes can hide a case variant.
+func needsExactKeys(rec json.RawMessage) bool {
+	for key := range objectFields(rec) {
+		for _, c := range key {
+			if c >= 'A' && c <= 'Z' || c == '\\' || c >= 0x80 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func decodeRecord[T any](rec json.RawMessage, dst *T) error {
+	if !needsExactKeys(rec) {
+		if err := json.Unmarshal(rec, dst); err == nil {
+			return nil
+		}
+		// A later duplicate may replace the invalid value.
+		var zero T
+		*dst = zero
+	}
+	if err := decodeObject(rec, dst); err != nil {
 		return &validate.Error{Msg: err.Error()}
 	}
 	return nil

@@ -7,12 +7,16 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"iter"
 	"log/slog"
 	"mime"
 	"net/http"
+	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -263,13 +267,122 @@ func (s *Server) readBody(w http.ResponseWriter, r *http.Request, dst any) error
 		return &validate.Error{Msg: "request body must be a JSON object"}
 	}
 
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	if err := dec.Decode(dst); err != nil {
+	if !json.Valid(raw) {
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		if err := dec.Decode(new(json.RawMessage)); err != nil {
+			return &validate.Error{Msg: "request body is not valid JSON: " + err.Error()}
+		}
+		return &validate.Error{Msg: "request body has trailing content after the JSON value"}
+	}
+
+	patch, isPatch := dst.(*map[string]json.RawMessage)
+	var known []jsonField
+	if isPatch {
+		known = []jsonField{{name: "mark_ended"}, {name: "ground_truth_end_pose_json"}}
+	} else {
+		known = jsonFields(reflect.TypeOf(dst).Elem())
+	}
+	fields := make(map[string]json.RawMessage)
+	for key, value := range objectFields(bytes.TrimSpace(raw)) {
+		key = bytes.TrimSpace(key)
+		name := key[1 : len(key)-1]
+		if bytes.IndexByte(name, '\\') >= 0 {
+			var decoded string
+			if err := json.Unmarshal(key, &decoded); err != nil {
+				return &validate.Error{Msg: err.Error()}
+			}
+			name = []byte(decoded)
+		}
+		for _, field := range known {
+			if string(name) == field.name {
+				fields[field.name] = bytes.TrimSpace(value)
+				break
+			}
+		}
+	}
+	if isPatch {
+		*patch = fields
+		return nil
+	}
+	if err := decodeFields(fields, dst); err != nil {
 		return &validate.Error{Msg: "request body is not valid JSON: " + err.Error()}
 	}
-	if dec.More() {
-		return &validate.Error{Msg: "request body has trailing content after the JSON value"}
+	return nil
+}
+
+// Input has already been validated by encoding/json.
+func objectFields(raw []byte) iter.Seq2[[]byte, []byte] {
+	return func(yield func([]byte, []byte) bool) {
+		depth, start, colon := 0, 1, 0
+		for i := 0; i < len(raw); i++ {
+			switch raw[i] {
+			case '"':
+				for i++; i < len(raw) && raw[i] != '"'; i++ {
+					if raw[i] == '\\' {
+						i++
+					}
+				}
+			case '{', '[':
+				depth++
+			case ':':
+				if depth == 1 {
+					colon = i
+				}
+			case '}', ']', ',':
+				if depth == 1 && colon >= start {
+					if !yield(raw[start:colon], raw[colon+1:i]) {
+						return
+					}
+					start = i + 1
+				}
+				if raw[i] != ',' {
+					depth--
+				}
+			}
+		}
+	}
+}
+
+func decodeObject(raw json.RawMessage, dst any) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return err
+	}
+	return decodeFields(fields, dst)
+}
+
+type jsonField struct {
+	name  string
+	index []int
+}
+
+// Walking a struct type for every record dominates decoding a large batch.
+var jsonFieldCache sync.Map // reflect.Type -> []jsonField
+
+func jsonFields(t reflect.Type) []jsonField {
+	if cached, ok := jsonFieldCache.Load(t); ok {
+		return cached.([]jsonField)
+	}
+	var fields []jsonField
+	for _, field := range reflect.VisibleFields(t) {
+		if !field.Anonymous {
+			fields = append(fields, jsonField{field.Tag.Get("json"), field.Index})
+		}
+	}
+	jsonFieldCache.Store(t, fields)
+	return fields
+}
+
+// Resolve duplicates before type checking. Direct struct decoding also
+// accepts case variants, so look up each JSON tag in the raw map instead.
+func decodeFields(fields map[string]json.RawMessage, dst any) error {
+	v := reflect.ValueOf(dst).Elem()
+	for _, field := range jsonFields(v.Type()) {
+		if raw, ok := fields[field.name]; ok {
+			if err := json.Unmarshal(raw, v.FieldByIndex(field.index).Addr().Interface()); err != nil {
+				return fmt.Errorf("%s: %w", field.name, err)
+			}
+		}
 	}
 	return nil
 }
