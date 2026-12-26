@@ -82,27 +82,30 @@ func Int32(field string, n *json.Number) (int32, error) {
 	return int32(v), nil
 }
 
-// integer parses a JSON number that must denote a whole number. An integral
-// float (1.0) is accepted and a fractional one is not, matching the reference
-// implementation's Pydantic models.
-//
-// The float path is bounded strictly rather than against MaxInt64: float64
-// cannot represent 2^63-1, so `f > math.MaxInt64` is false for f == 2^63 and the
-// subsequent int64(f) conversion would be implementation-defined. Comparing
-// against 2^63 as a float is exact.
 func integer(s string) (int64, error) {
-	if v, err := strconv.ParseInt(s, 10, 64); err == nil {
-		return v, nil
+	if !strings.ContainsAny(s, ".eE") {
+		return strconv.ParseInt(s, 10, 64)
 	}
-	f, err := strconv.ParseFloat(s, 64)
-	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) {
-		return 0, fmt.Errorf("not an integer")
+	exponent := "0"
+	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		s, exponent = s[:i], s[i+1:]
 	}
-	const twoPow63 = float64(1 << 63)
-	if f >= twoPow63 || f < -twoPow63 {
-		return 0, fmt.Errorf("out of range")
+	whole, fraction, _ := strings.Cut(s, ".")
+	digits := whole + fraction
+	significant := strings.TrimRight(digits, "0")
+	if significant == "" || significant == "-" {
+		return 0, nil
 	}
-	return int64(f), nil
+	power, err := strconv.ParseInt(exponent, 10, 32)
+	if err != nil {
+		return 0, err
+	}
+	// Only trailing zeros can move past the decimal point without losing precision.
+	zeros := power + int64(len(whole)-len(significant))
+	if zeros < 0 || zeros > 18 {
+		return 0, errors.New("not an integer in range")
+	}
+	return strconv.ParseInt(significant+strings.Repeat("0", int(zeros)), 10, 64)
 }
 
 // ParseInt32Path parses a path parameter that fills an `integer` column.
