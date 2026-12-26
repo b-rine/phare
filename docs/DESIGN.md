@@ -64,7 +64,8 @@ A non-integer path such as `/runs/abc/poses` returns 422.
 - Required fields reject both omission and `null`. On creation, either
   leaves optional fields unset.
 - `seq`, `width` and `height` must fit a signed 32-bit integer.
-  Integral values such as `1.0` pass.
+  Phare checks the exact decimal value. `1.0` and `10e-1` pass, while
+  `1.0000000000000001` and `1e-400` fail.
 - `t` counts seconds from run start. Negative, tied and out-of-order times
   are valid. Times and measurements must be finite.
 - `object_id`, `stage`, `frame_path` and `git_commit` are text.

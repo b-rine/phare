@@ -70,3 +70,46 @@ func TestExactGroundTruthKeys(t *testing.T) {
 		t.Errorf("got pose %s, error %v", pose, err)
 	}
 }
+
+func TestRecordDuplicatesAndNulls(t *testing.T) {
+	for _, fields := range []string{
+		`"seq":false,"seq":2`,
+		`"seq":2,"ſeq":3`,
+		`"seq":2,"\u0053eq":3`,
+		`"seq":false,"\u0073eq":2`,
+	} {
+		rec := json.RawMessage(`{` + fields + `,"t":1,"object_id":"o","ttc_seconds":4,"bbox_json":{"x":1},"bbox_json":null}`)
+		_, seq, extra, err := decodeTtc(rec)
+		if err != nil || seq != 2 || extra[2] != nil {
+			t.Errorf("%s: got seq %d, extra %v, error %v", fields, seq, extra, err)
+		}
+	}
+	rec := json.RawMessage(`{"seq":2,"seq":null,"t":1,"object_id":"o","ttc_seconds":4}`)
+	if _, _, _, err := decodeTtc(rec); err == nil {
+		t.Error("accepted null seq")
+	}
+}
+
+func TestNeedsExactKeys(t *testing.T) {
+	for _, rec := range []string{
+		`{"t":1E-6}`,
+		`{"stage":"FFT","object_id":"Car-1"}`,
+		`{"stage":"Ω\",\"SEQ\":1\\","extra":[{"T":"}"}],"t":1}`,
+	} {
+		if needsExactKeys([]byte(rec)) {
+			t.Errorf("unnecessary fallback for %s", rec)
+		}
+		withVariant := rec[:len(rec)-1] + `, "SEQ" : 3}`
+		if !needsExactKeys([]byte(withVariant)) {
+			t.Errorf("missed case variant in %s", withVariant)
+		}
+	}
+}
+
+func TestIgnoredEnvelopeFields(t *testing.T) {
+	var patch map[string]json.RawMessage
+	err := readJSON(`{"ignored":[{"mark_ended":false}],"Mark_ended":false,"mark_ended":1,"mark\u005fended" : true }`, &patch)
+	if err != nil || len(patch) != 1 || string(patch["mark_ended"]) != "true" {
+		t.Fatalf("got patch %s, error %v", patch, err)
+	}
+}
